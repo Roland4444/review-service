@@ -1,0 +1,73 @@
+//! All cross-service traffic is AMQPS. Database outbox is committed with UI changes.
+use super::{wire::*, *};
+use anyhow::{ensure, Result};
+use lapin::{options::*, types::FieldTable, BasicProperties, Connection, ConnectionProperties, Channel, publisher_confirm::Confirmation};
+use prost::Message;
+use tokio_amqp::*;
+
+const MAX_BODY: usize=8*1024*1024;
+#[derive(Clone)]struct Config{url:String,requests:String,responses:String}
+impl Config{
+ fn load()->Result<Self>{let url=env::var("AMQP_URL")?;ensure!(url.starts_with("amqps://"),"AMQPS required");let prefix=env::var("REVIEW_QUEUE_PREFIX").unwrap_or_else(|_|"relits.test1134".into());ensure!(prefix=="relits.test1134","v0.2 supports TEST queues only");Ok(Self{url,requests:format!("{prefix}.review.requests"),responses:format!("{prefix}.review.responses.sbis")})}
+}
+pub async fn enqueue(tx:&mut sqlx::Transaction<'_,sqlx::Postgres>,event:&ReviewEvent)->Result<(),sqlx::Error>{
+ sqlx::query("INSERT INTO review_outbox(event_id,request_id,payload) VALUES($1,$2,$3) ON CONFLICT(event_id) DO NOTHING").bind(&event.event_id).bind(&event.request_id).bind(event.encode_to_vec()).execute(&mut **tx).await?;Ok(())
+}
+fn valid_request(r:&ReviewRequest)->bool{
+ let name=r.filename.to_ascii_lowercase();let b=&r.original_document;
+ let magic=(name.ends_with(".pdf")&&b.starts_with(b"%PDF-"))||((name.ends_with(".xlsx")||name.ends_with(".docx"))&&b.starts_with(b"PK\x03\x04"))||((name.ends_with(".xls")||name.ends_with(".doc"))&&b.starts_with(&[0xd0,0xcf,0x11,0xe0,0xa1,0xb1,0x1a,0xe1]))||(name.ends_with(".xml")&&is_contract(&r.document_type)&&!b.is_empty());
+ let allowed=if r.document_type=="invoice" {name.ends_with(".pdf")||name.ends_with(".xls")||name.ends_with(".xlsx")}else{is_contract(&r.document_type)};
+ allowed&&magic&&b.len()<=MAX_FILE&&valid_id(&r.job_id)&&valid_id(&r.request_id)&&r.request_id==format!("{}--review-{}",r.job_id,r.source_revision)&&r.source_revision>0&&r.source_revision<=i64::MAX as u64&&r.assigned_user_id>0&&r.assigned_user_id<=i64::MAX as u64&&r.filename.chars().count()<=250&&!r.reason.trim().is_empty()&&r.reason.chars().count()<=4000&&r.recognized_fields_json.len()<=128*1024&&digest(b)==r.source_sha256
+}
+async fn register(a:&App,r:ReviewRequest,body:&[u8])->Result<bool>{
+ if !valid_request(&r){return Ok(false)}
+ let fields:Value=match serde_json::from_str::<Value>(&r.recognized_fields_json){Ok(v) if v.is_object()=>v,_=>return Ok(false)};
+ let hash=digest(body);let mut tx=a.db.begin().await?;
+ let id=Uuid::new_v4();
+ sqlx::query("INSERT INTO reviews(id,job_id,request_id,source_revision,document_type,request_sha256,assigned_user_id,reason,filename,original,original_sha256,initial_fields) VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12) ON CONFLICT DO NOTHING")
+ .bind(id).bind(&r.job_id).bind(&r.request_id).bind(r.source_revision as i64).bind(&r.document_type).bind(&hash).bind(r.assigned_user_id as i64).bind(&r.reason).bind(&r.filename).bind(&r.original_document).bind(&r.source_sha256).bind(fields).execute(&mut *tx).await?;
+ let old:Option<(Uuid,String)>=sqlx::query_as("SELECT id,request_sha256 FROM reviews WHERE request_id=$1").bind(&r.request_id).fetch_optional(&mut *tx).await?;
+ let Some((id,old_hash))=old else{return Ok(false)};if old_hash!=hash{return Ok(false)}
+ let event=ReviewEvent{request_id:r.request_id.clone(),event_id:format!("{}--registered",r.request_id),kind:"REGISTERED".into(),review_id:id.to_string(),job_id:r.job_id,source_revision:r.source_revision,source_sha256:r.source_sha256,document_type:r.document_type,editor_user_id:0,corrected_fields_json:String::new(),comment:String::new(),url:link(a,id),decision:String::new()};
+ enqueue(&mut tx,&event).await?;tx.commit().await?;println!("[REVIEW] registered {}",id);Ok(true)
+}
+async fn receipt(a:&App,r:ReviewReceipt)->Result<bool>{
+ let Ok(id)=Uuid::parse_str(&r.review_id) else{return Ok(false)};
+ let mut tx=a.db.begin().await?;
+ let found=sqlx::query("UPDATE review_outbox o SET received_at=COALESCE(o.received_at,now()) FROM reviews r WHERE o.request_id=r.request_id AND o.event_id=$1 AND r.request_id=$2 AND r.id=$3 AND r.original_sha256=$4").bind(&r.event_id).bind(&r.request_id).bind(id).bind(&r.source_sha256).execute(&mut *tx).await?.rows_affected();
+ if found!=1{return Ok(false)}
+ if r.event_id==format!("{}--decision",r.request_id){sqlx::query("UPDATE reviews SET state='ACKNOWLEDGED',acknowledged_at=COALESCE(acknowledged_at,now()) WHERE id=$1 AND state='SUBMITTED'").bind(id).execute(&mut *tx).await?;}
+ tx.commit().await?;Ok(true)
+}
+async fn handle(a:&App,c:&Config,d:&lapin::message::Delivery)->Result<bool>{
+ if d.data.len()>MAX_BODY||d.properties.content_type().as_ref().map(|x|x.as_str())!=Some("application/x-protobuf")||d.properties.reply_to().as_ref().map(|x|x.as_str())!=Some(c.responses.as_str()){return Ok(false)}
+ let id=d.properties.correlation_id().as_ref().map(|x|x.as_str()).unwrap_or("");
+ match d.properties.kind().as_ref().map(|x|x.as_str()){
+ Some("ReviewRequest")=>match ReviewRequest::decode(d.data.as_slice()){Ok(r) if r.request_id==id=>register(a,r,&d.data).await,_=>Ok(false)},
+ Some("ReviewReceipt")=>match ReviewReceipt::decode(d.data.as_slice()){Ok(r) if r.request_id==id=>receipt(a,r).await,_=>Ok(false)},_=>Ok(false)}
+}
+async fn send(ch:&Channel,q:&str,event:&ReviewEvent,body:&[u8])->Result<()>{
+ let p=BasicProperties::default().with_delivery_mode(2).with_content_type("application/x-protobuf".into()).with_type("ReviewEvent".into()).with_correlation_id(event.request_id.clone().into()).with_message_id(event.event_id.clone().into());
+ let result=ch.basic_publish("",q,BasicPublishOptions{mandatory:true,..Default::default()},body,p).await?.await?;ensure!(matches!(result,Confirmation::Ack(None)),"publish unconfirmed or unrouted");Ok(())
+}
+async fn run(a:&App,c:&Config)->Result<()>{
+ let conn=Connection::connect(&c.url,ConnectionProperties::default().with_tokio()).await.map_err(|_|anyhow::anyhow!("AMQPS connection failed"))?;
+ let ch=conn.create_channel().await?;let pubch=conn.create_channel().await?;
+ // Passive: never change existing topology or silently fall back to another queue.
+ for q in [&c.requests,&c.responses]{ch.queue_declare(q,QueueDeclareOptions{passive:true,..Default::default()},FieldTable::default()).await?;}
+ pubch.confirm_select(ConfirmSelectOptions::default()).await?;println!("[REVIEW AMQP] ready {} / {}",c.requests,c.responses);
+ loop{
+  if let Some(msg)=ch.basic_get(&c.requests,BasicGetOptions{no_ack:false}).await?{
+    let d=&msg.delivery;
+    if handle(a,c,d).await?{d.ack(BasicAckOptions::default()).await?;}else{eprintln!("[REVIEW] invalid/conflicting message sent to DLQ");d.nack(BasicNackOptions{requeue:false,..Default::default()}).await?;}
+  }
+  // Retry until application receipt. Crash between confirm and SQL update is safe.
+  let rows:Vec<(String,Vec<u8>)>=sqlx::query_as("SELECT event_id,payload FROM review_outbox WHERE received_at IS NULL AND (published_at IS NULL OR published_at<now()-interval '10 minutes') ORDER BY created_at LIMIT 10").fetch_all(&a.db).await?;
+  for (id,b) in rows{let e=ReviewEvent::decode(b.as_slice())?;send(&pubch,&c.responses,&e,&b).await?;sqlx::query("UPDATE review_outbox SET published_at=now() WHERE event_id=$1").bind(id).execute(&a.db).await?;}
+  tokio::time::sleep(Duration::from_millis(500)).await;
+ }
+}
+pub fn start(a:App)->Result<()>{let c=Config::load()?;tokio::spawn(async move{loop{if run(&a,&c).await.is_err(){eprintln!("[REVIEW AMQP] disconnected or operation failed; retry in 5s")}tokio::time::sleep(Duration::from_secs(5)).await;}});Ok(())}
+#[cfg(test)]mod tests{use super::*;
+ #[test]fn basic_wire_request(){let b=b"%PDF-test".to_vec();let mut r=ReviewRequest{request_id:"job-1--review-1".into(),job_id:"job-1".into(),document_type:"contract".into(),assigned_user_id:516,filename:"test.pdf".into(),source_sha256:digest(&b),original_document:b,recognized_fields_json:"{}".into(),reason:"test".into(),source_revision:1};assert!(valid_request(&r));let bytes=r.encode_to_vec();assert_eq!(ReviewRequest::decode(bytes.as_slice()).unwrap(),r);r.source_sha256="bad".into();assert!(!valid_request(&r));}
+}

@@ -1,0 +1,36 @@
+syntax = "proto3";
+package relits.sbis.review.v1;
+// One immutable request per source revision. Original bytes, not base64.
+message ReviewRequest {
+ string request_id = 1;
+ string job_id = 2;
+ string document_type = 3;
+ uint64 assigned_user_id = 4;
+ string filename = 5;
+ bytes original_document = 6;
+ string source_sha256 = 7;
+ string recognized_fields_json = 8;
+ string reason = 9;
+ uint64 source_revision = 10;
+}
+message ReviewEvent {
+ string request_id = 1;
+ string event_id = 2;
+ string kind = 3; // REGISTERED or DECISION
+ string review_id = 4;
+ string job_id = 5;
+ uint64 source_revision = 6;
+ string source_sha256 = 7;
+ string document_type = 8;
+ uint64 editor_user_id = 9;
+ string corrected_fields_json = 10;
+ string comment = 11;
+ string url = 12;
+ string decision = 13; // CONFIRMED, not a CRM write authorization
+}
+message ReviewReceipt {
+ string request_id = 1;
+ string event_id = 2;
+ string review_id = 3;
+ string source_sha256 = 4;
+}

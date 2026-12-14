@@ -1,0 +1,14 @@
+[Unit]
+Description=SBIS manual review service
+
+[Service]
+Type=simple
+WorkingDirectory=%h/rust/review-service
+ExecStart=%h/rust/review-service/run.sh
+Restart=on-failure
+RestartSec=5
+UMask=0077
+NoNewPrivileges=true
+
+[Install]
+WantedBy=default.target

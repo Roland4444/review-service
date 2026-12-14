@@ -1,0 +1,284 @@
+use axum::{
+    body::Body,
+    extract::{DefaultBodyLimit, Form, Path, Query, State},
+    http::{header, HeaderMap, HeaderValue, StatusCode},
+    middleware::{self, Next},
+    response::{Html, IntoResponse, Response},
+    routing::{get, post}, Json, Router,
+};
+mod broker;
+mod wire;
+use chrono::NaiveDate;
+use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
+use sqlx::{postgres::PgPoolOptions, PgPool};
+use std::{collections::HashMap, env, sync::Arc, time::Duration};
+use subtle::ConstantTimeEq;
+use tokio::sync::Mutex;
+use uuid::Uuid;
+
+const MAX_FILE: usize = 7 * 1024 * 1024;
+const INVOICE_FIELDS: &[(&str, &str)] = &[
+    ("invoice_number", "Номер счёта"), ("invoice_date", "Дата счёта (ГГГГ-ММ-ДД)"),
+    ("amount_kopecks", "Сумма в копейках (целое число)"), ("currency", "Валюта"),
+    ("supplier_name", "Поставщик"), ("supplier_inn", "ИНН поставщика"),
+    ("supplier_kpp", "КПП поставщика"), ("payer_name", "Плательщик"),
+    ("payer_inn", "ИНН плательщика"), ("supplier_bank", "Название банка"),
+    ("supplier_bik", "БИК"), ("supplier_account", "Счёт получателя"),
+    ("supplier_corr_account", "Корреспондентский счёт"), ("treasury_eks", "Казначейский ЕКС"),
+    ("stated_contract_number", "Номер договора"), ("stated_contract_date", "Дата договора"),
+    ("payment_purpose", "Назначение платежа"), ("payment_description", "Описание платежа"),
+    ("cost_article", "Статья затрат"), ("handwritten_note", "Рукописная пометка"),
+];
+
+const CONTRACT_FIELDS: &[(&str,&str)] = &[
+ ("own_number","Номер документа"),("own_date","Дата документа (ГГГГ-ММ-ДД)"),
+ ("our_name","Наша организация"),("our_inn","Наш ИНН"),
+ ("counterparty_name","Контрагент"),("counterparty_inn","ИНН контрагента"),
+ ("subject","Предмет"),("amount_rub","Сумма в рублях (пусто, если не установлена)"),
+ ("currency","Валюта"),("base_number","Номер основного договора"),("base_date","Дата основного договора"),
+ ("valid_from","Действует с"),("valid_to","Действует до"),("payment_terms","Условия оплаты")
+];
+fn is_contract(kind:&str)->bool {matches!(kind,"contract"|"supplement"|"specification")}
+fn field_list(kind:&str)->&'static [(&'static str,&'static str)] {if kind=="invoice" {INVOICE_FIELDS}else{CONTRACT_FIELDS}}
+fn label_kind(kind:&str)->&'static str {match kind {"invoice"=>"Счёт","contract"=>"Договор","supplement"=>"Дополнительное соглашение","specification"=>"Спецификация",_=>"Документ"}}
+
+#[derive(Clone)]
+struct App {
+    db: PgPool, http: reqwest::Client, portal: String, base: String,
+    client_id: String, client_secret: String, notify_enabled: bool,
+    // Single process; serialize token rotation and installation.
+    oauth_lock: Arc<Mutex<()>>,
+}
+#[derive(Debug)]
+struct ErrApi(StatusCode, &'static str);
+type R<T> = Result<T, ErrApi>;
+impl IntoResponse for ErrApi {
+    fn into_response(self) -> Response { (self.0, Json(json!({"error":self.1}))).into_response() }
+}
+fn bad(s: &'static str) -> ErrApi { ErrApi(StatusCode::BAD_REQUEST,s) }
+fn denied() -> ErrApi { ErrApi(StatusCode::FORBIDDEN,"access_denied") }
+fn missing() -> ErrApi { ErrApi(StatusCode::NOT_FOUND,"not_found") }
+fn conflict() -> ErrApi { ErrApi(StatusCode::CONFLICT,"state_or_version_conflict") }
+fn db_err(_: sqlx::Error) -> ErrApi { eprintln!("database operation failed"); ErrApi(StatusCode::INTERNAL_SERVER_ERROR,"database_error") }
+fn remote() -> ErrApi { ErrApi(StatusCode::BAD_GATEWAY,"bitrix_request_failed") }
+fn digest(b: &[u8]) -> String { format!("{:x}", Sha256::digest(b)) }
+fn equal_secret(a: &str,b: &str) -> bool { let x:[u8;32]=Sha256::digest(a.as_bytes()).into(); let y:[u8;32]=Sha256::digest(b.as_bytes()).into(); bool::from(x.ct_eq(&y)) }
+fn esc(s: &str) -> String { s.replace('&',"&amp;").replace('<',"&lt;").replace('>',"&gt;").replace('"',"&quot;").replace('\'',"&#39;") }
+fn scalar(v: &Value) -> String { match v {Value::String(s)=>s.clone(),Value::Number(n)=>n.to_string(),_=>String::new()} }
+fn strv<'a>(v:&'a Value,k:&str)->&'a str {v.get(k).and_then(Value::as_str).unwrap_or("")}
+fn valid_id(s:&str)->bool {!s.is_empty() && s.len()<=160 && s.bytes().all(|c|c.is_ascii_alphanumeric() || b"-_: .".contains(&c)) && !s.contains(' ')}
+fn required<'a>(m:&'a HashMap<String,String>,k:&str)->R<&'a str> {m.get(k).map(String::as_str).filter(|s|!s.is_empty()).ok_or_else(denied)}
+fn link(a:&App,id:Uuid)->String {format!("https://{}/marketplace/view/{}/?params%5Breview_id%5D={}",a.portal,a.client_id,id)}
+fn menu(a:&App)->String {format!("https://{}/marketplace/view/{}/",a.portal,a.client_id)}
+
+async fn headers(State(a):State<App>, req:axum::extract::Request,next:Next)->Response {
+    let mut res=next.run(req).await; let h=res.headers_mut();
+    h.insert(header::CACHE_CONTROL,HeaderValue::from_static("no-store"));
+    h.insert("referrer-policy",HeaderValue::from_static("no-referrer"));
+    h.insert("x-content-type-options",HeaderValue::from_static("nosniff"));
+    let csp=format!("default-src 'none'; script-src 'self' https://api.bitrix24.com; style-src 'unsafe-inline'; frame-ancestors https://{}; form-action 'self'; base-uri 'none'",a.portal);
+    if let Ok(v)=HeaderValue::from_str(&csp){h.insert("content-security-policy",v);}
+    res
+}
+async fn rest_raw(a:&App,method:&str,token:&str,mut params:Value)->R<Value>{
+    params["auth"]=json!(token);
+    let r=a.http.post(format!("https://{}/rest/{}",a.portal,method)).json(&params).send().await.map_err(|_|remote())?;
+    r.json::<Value>().await.map_err(|_|remote())
+}
+fn rest_result(v:Value)->R<Value>{ if v.get("error").is_some(){Err(remote())}else{v.get("result").cloned().ok_or_else(remote)} }
+async fn rest(a:&App,m:&str,t:&str,p:Value)->R<Value>{rest_result(rest_raw(a,m,t,p).await?)}
+async fn verify_app(a:&App,token:&str)->R<()> {
+    let app=rest(a,"app.info",token,json!({})).await?;
+    if strv(&app,"CODE")!=a.client_id {return Err(denied())} Ok(())
+}
+async fn current(a:&App,token:&str)->R<i64>{
+    let u=rest(a,"user.current",token,json!({})).await?;
+    if matches!(u.get("ACTIVE"),Some(Value::Bool(false))) || strv(&u,"ACTIVE")=="N" {return Err(denied())}
+    scalar(&u["ID"]).parse::<i64>().ok().filter(|n|*n>0).ok_or_else(denied)
+}
+#[derive(sqlx::FromRow)]
+struct Install {member_id:String,application_token:String,access_token:String,refresh_token:String}
+async fn installed(a:&App)->R<Option<Install>>{
+    sqlx::query_as("SELECT member_id,application_token,access_token,refresh_token FROM b24_install WHERE singleton=true").fetch_optional(&a.db).await.map_err(db_err)
+}
+async fn refresh(a:&App,refresh_token:&str,member:&str)->R<(String,String)> {
+    let v=a.http.get("https://oauth.bitrix.info/oauth/token/").query(&[
+        ("grant_type","refresh_token"),("client_id",a.client_id.as_str()),("client_secret",a.client_secret.as_str()),("refresh_token",refresh_token)
+    ]).send().await.map_err(|_|remote())?.json::<Value>().await.map_err(|_|remote())?;
+    if v.get("error").is_some() || strv(&v,"member_id")!=member || strv(&v,"client_endpoint")!=format!("https://{}/rest/",a.portal) {return Err(denied())}
+    let (t,r)=(strv(&v,"access_token"),strv(&v,"refresh_token")); if t.is_empty()||r.is_empty(){return Err(remote())} Ok((t.into(),r.into()))
+}
+async fn install(a:&App,f:&HashMap<String,String>)->R<Html<String>>{
+    let _guard=a.oauth_lock.lock().await;
+    let token=required(f,"AUTH_ID")?;
+    verify_app(a,token).await?;
+    if rest(a,"user.admin",token,json!({})).await?!=json!(true){return Err(denied())}
+    let member=required(f,"member_id")?; let application_token=required(f,"APPLICATION_TOKEN")?;
+    if let Some(old)=installed(a).await? {
+        if old.member_id!=member || !equal_secret(&old.application_token,application_token) {return Err(denied())}
+    }
+    // OAuth exchange proves that the provided refresh token belongs to this client and portal.
+    let (access,refresh_token)=refresh(a,required(f,"REFRESH_ID")?,member).await?;
+    verify_app(a,&access).await?;
+    if rest(a,"user.admin",&access,json!({})).await?!=json!(true){return Err(denied())}
+    let p=rest(a,"placement.get",&access,json!({})).await?;
+    let existing=p.as_array().ok_or_else(remote)?.iter().find(|r|strv(r,"placement")=="REST_APP_URI");
+    if let Some(r)=existing { if strv(r,"handler")!=a.base {return Err(conflict())} }
+    else if rest(a,"placement.bind",&access,json!({"PLACEMENT":"REST_APP_URI","HANDLER":a.base})).await?!=json!(true){return Err(remote())}
+    sqlx::query("INSERT INTO b24_install(singleton,member_id,application_token,access_token,refresh_token) VALUES(true,$1,$2,$3,$4) ON CONFLICT(singleton) DO UPDATE SET access_token=EXCLUDED.access_token,refresh_token=EXCLUDED.refresh_token,updated_at=now()")
+        .bind(member).bind(application_token).bind(access).bind(refresh_token).execute(&a.db).await.map_err(db_err)?;
+    Ok(page("Установка",&format!("<h1>Приложение зарегистрировано</h1><p>REST_APP_URI подключён. Завершение установки в Битрикс24.</p><script src=\"https://api.bitrix24.com/api/v1/\"></script><script src=\"{}install.js\"></script>",esc(&a.base))))
+}
+async fn app_get()->Html<String>{page("СБИС — ручная проверка","<h1>Ручная проверка СБИС</h1><p>Откройте приложение или ссылку на документ внутри Битрикс24. Прямой вход не предоставляет доступ к документам.</p>")}
+async fn app_post(State(a):State<App>,Query(q):Query<HashMap<String,String>>,Form(f):Form<HashMap<String,String>>)->R<Html<String>>{
+    let domain=q.get("DOMAIN").or_else(||f.get("DOMAIN")).map(String::as_str).unwrap_or("");
+    if domain!=a.portal {return Err(denied())}
+    if q.get("action").map(String::as_str)==Some("install"){return install(&a,&f).await}
+    let i=installed(&a).await?.ok_or_else(denied)?;
+    if i.member_id!=required(&f,"member_id")? || !equal_secret(&i.application_token,required(&f,"APPLICATION_TOKEN")?) {return Err(denied())}
+    let t=required(&f,"AUTH_ID")?; verify_app(&a,t).await?;
+    let uid=current(&a,t).await?;
+    let opts:Value=serde_json::from_str(f.get("PLACEMENT_OPTIONS").map(String::as_str).unwrap_or("{}")).map_err(|_|bad("invalid_placement_options"))?;
+    if let Some(id)=opts.get("review_id").and_then(Value::as_str){
+        let id=Uuid::parse_str(id).map_err(|_|missing())?;
+        let r=load_owned(&a,id,uid).await?;
+        let session=make_session(&a,uid).await?;
+        return Ok(edit_page(&a,&r,&session))
+    }
+    let rows:Vec<ListRow>=sqlx::query_as("SELECT id,job_id,reason,state,filename FROM reviews WHERE assigned_user_id=$1 ORDER BY created_at DESC LIMIT 200").bind(uid).fetch_all(&a.db).await.map_err(db_err)?;
+    let mut html=format!("<h1>Мои документы</h1><p>Пользователь №{}. Последние 200 заданий.</p>",uid);
+    if rows.is_empty(){html.push_str("<p>Нет назначенных документов.</p>")}
+    for r in rows {html.push_str(&format!("<section><b>{}</b> · {}<p>{}</p><small>{}</small><p><a target=\"_top\" href=\"{}\">Открыть документ</a></p></section>",esc(&r.filename),esc(&r.state),esc(&r.reason),esc(&r.job_id),esc(&link(&a,r.id))))}
+    Ok(page("Мои документы",&html))
+}
+#[derive(sqlx::FromRow)]
+struct ListRow {id:Uuid,job_id:String,reason:String,state:String,filename:String}
+#[derive(sqlx::FromRow)]
+struct Review {id:Uuid,job_id:String,request_id:String,source_revision:i64,document_type:String,original_sha256:String,reason:String,filename:String,initial_fields:Value,corrected_fields:Option<Value>,state:String,version:i64}
+async fn load_owned(a:&App,id:Uuid,uid:i64)->R<Review>{sqlx::query_as("SELECT id,job_id,request_id,source_revision,document_type,original_sha256,reason,filename,initial_fields,corrected_fields,state,version FROM reviews WHERE id=$1 AND assigned_user_id=$2").bind(id).bind(uid).fetch_optional(&a.db).await.map_err(db_err)?.ok_or_else(missing)}
+async fn make_session(a:&App,uid:i64)->R<String>{
+    let t=format!("{}{}",Uuid::new_v4().simple(),Uuid::new_v4().simple());
+    sqlx::query("INSERT INTO sessions(token_hash,user_id,expires_at) VALUES($1,$2,now()+interval '15 minutes')").bind(digest(t.as_bytes())).bind(uid).execute(&a.db).await.map_err(db_err)?;Ok(t)
+}
+async fn session_user(a:&App,t:&str)->R<i64>{if t.len()!=64{return Err(denied())} sqlx::query_scalar("SELECT user_id FROM sessions WHERE token_hash=$1 AND expires_at>now()").bind(digest(t.as_bytes())).fetch_optional(&a.db).await.map_err(db_err)?.ok_or_else(denied)}
+fn page(title:&str,body:&str)->Html<String>{Html(format!(r#"<!doctype html><html lang="ru"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>{}</title><style>body{{margin:20px auto;padding:0 20px;max-width:1100px;background:#f3f6fa;font:15px system-ui;color:#17283b}}h1{{font-size:24px}}section,form.card{{background:white;border:1px solid #d7dfe9;border-radius:12px;padding:18px;margin:12px 0}}.fields{{display:grid;grid-template-columns:repeat(auto-fit,minmax(280px,1fr));gap:14px}}label{{display:block;font-size:13px;font-weight:600}}input,textarea{{display:block;width:100%;box-sizing:border-box;padding:9px;margin-top:5px;border:1px solid #bbc6d4;border-radius:6px;font:inherit}}button,a.btn{{display:inline-block;background:#1765a6;color:white;border:0;border-radius:7px;padding:10px 16px;font:inherit;cursor:pointer;text-decoration:none}}small{{overflow-wrap:anywhere;color:#556}}.note{{border-left:4px solid #d39130;background:#fff8e9;padding:12px}}a{{color:#1765a6}}pre{{white-space:pre-wrap;overflow-wrap:anywhere}}</style></head><body>{}</body></html>"#,esc(title),body))}
+fn edit_page(a:&App,r:&Review,s:&str)->Html<String>{
+    let mut b=format!("<h1>{}</h1><small>{}</small><p>Статус: <b>{}</b></p><p class=\"note\">{}</p><form method=\"post\" target=\"_blank\" action=\"{}document/{}\"><input type=\"hidden\" name=\"session\" value=\"{}\"><button>Открыть / скачать оригинал</button></form>",esc(&r.filename),esc(&r.job_id),esc(&r.state),esc(&r.reason),esc(&a.base),r.id,esc(s));
+    if r.state!="OPEN" {b.push_str(&format!("<section>Исправления уже переданы на проверку.<pre>{}</pre></section>",esc(&r.corrected_fields.as_ref().unwrap_or(&r.initial_fields).to_string())));return page(label_kind(&r.document_type),&b)}
+    b.push_str(&format!("<form class=\"card\" method=\"post\" action=\"{}submit/{}\"><input type=\"hidden\" name=\"session\" value=\"{}\"><input type=\"hidden\" name=\"version\" value=\"{}\"><div class=\"fields\">",esc(&a.base),r.id,esc(s),r.version));
+    for (key,label) in field_list(&r.document_type) {let val=scalar(&r.initial_fields[*key]);b.push_str(&format!("<label>{}<input name=\"{}\" value=\"{}\" maxlength=\"4000\"></label>",esc(label),key,esc(&val)))}
+    b.push_str("</div><p><label>Комментарий к проверке<textarea name=\"comment\" required maxlength=\"2000\" rows=\"3\"></textarea></label></p><p>Сохранение не создаёт и не изменяет карточку CRM. Исправленные данные передаются на повторную валидацию.</p><button>Подтвердить и передать на проверку</button></form>");page(label_kind(&r.document_type),&b)
+}
+fn digits(s:&str,n:usize)->bool{s.len()==n && s.bytes().all(|c|c.is_ascii_digit())}
+fn account_checksum(bik:&str,acc:&str,corr:bool)->bool{
+    if !digits(bik,9)||!digits(acc,20){return false}
+    let prefix=if corr{format!("0{}",&bik[4..6])}else{bik[6..9].to_string()};
+    format!("{}{}",prefix,acc).bytes().enumerate().map(|(i,c)|u32::from(c-b'0')*[7,1,3][i%3]).sum::<u32>()%10==0
+}
+fn validate_invoice(v:&Value)->R<()> {
+    if strv(v,"invoice_number").trim().is_empty(){return Err(bad("invoice_number_required"))}
+    if NaiveDate::parse_from_str(strv(v,"invoice_date"),"%Y-%m-%d").is_err(){return Err(bad("invoice_date_invalid"))}
+    if v["amount_kopecks"].as_i64().unwrap_or(0)<=0{return Err(bad("amount_invalid"))}
+    if strv(v,"currency")!="RUB"{return Err(bad("currency_not_supported"))}
+    for k in ["supplier_inn","payer_inn"]{let s=strv(v,k);if !inn_valid(s){return Err(bad("inn_invalid"))}}
+    if strv(v,"supplier_inn")==strv(v,"payer_inn"){return Err(bad("same_parties"))}
+    let bik=strv(v,"supplier_bik");let acc=strv(v,"supplier_account");let corr=strv(v,"supplier_corr_account");let eks=strv(v,"treasury_eks");
+    if strv(v,"supplier_bank").trim().is_empty()||strv(v,"supplier_bank").trim().ends_with(" г.")||strv(v,"supplier_bank").trim().ends_with(" по")||!digits(bik,9)||!digits(acc,20){return Err(bad("bank_fields_required"))}
+    if acc.starts_with("03") { // Treasury accounts require EKS; final domain validation is downstream.
+        if !digits(eks,20)||!corr.is_empty(){return Err(bad("treasury_fields_invalid"))}
+    }else if !account_checksum(bik,acc,false)||!account_checksum(bik,corr,true)||!eks.is_empty(){return Err(bad("bank_checksum_invalid"))}
+    Ok(())
+}
+fn inn_valid(s:&str)->bool {
+    if !(digits(s,10)||digits(s,12)){return false}
+    let d:Vec<u32>=s.bytes().map(|b|u32::from(b-b'0')).collect();
+    let c=|w:&[u32]|d.iter().zip(w).map(|(x,y)|x*y).sum::<u32>()%11%10;
+    if d.len()==10 {d[9]==c(&[2,4,10,3,5,9,4,6,8])}else{d[10]==c(&[7,2,4,10,3,5,9,4,6,8])&&d[11]==c(&[3,7,2,4,10,3,5,9,4,6,8])}
+}
+fn validate_fields(v:&Value)->R<()> {
+    let k=strv(v,"document_type");
+    if k=="invoice" {return validate_invoice(v)}
+    if !is_contract(k){return Err(bad("unknown_document_type"))}
+    for key in ["own_number","our_name","counterparty_name"]{if strv(v,key).trim().is_empty(){return Err(bad("contract_required_field"))}}
+    for key in ["our_inn","counterparty_inn"]{if !inn_valid(strv(v,key)){return Err(bad("inn_invalid"))}}
+    if strv(v,"our_inn")==strv(v,"counterparty_inn"){return Err(bad("same_parties"))}
+    for key in ["own_date","base_date","valid_from","valid_to"] {let x=strv(v,key);if (key=="own_date"||!x.is_empty())&&NaiveDate::parse_from_str(x,"%Y-%m-%d").is_err(){return Err(bad("date_invalid"))}}
+    if k!="contract"&&strv(v,"base_number").trim().is_empty(){return Err(bad("base_number_required"))}
+    if !strv(v,"valid_from").is_empty()&&!strv(v,"valid_to").is_empty()&&strv(v,"valid_from")>strv(v,"valid_to"){return Err(bad("date_range_invalid"))}
+    let raw=strv(v,"amount_rub");if !raw.is_empty(){let raw=raw.replace(',',".");let mut it=raw.split('.');let whole=it.next().unwrap_or("");let frac=it.next().unwrap_or("");if whole.is_empty()||whole.len()>15||!whole.bytes().all(|b|b.is_ascii_digit())||(raw.contains('.')&&frac.is_empty())||frac.len()>2||!frac.bytes().all(|b|b.is_ascii_digit())||it.next().is_some()||strv(v,"currency")!="RUB"{return Err(bad("contract_amount_invalid"))}}
+    Ok(())
+}
+async fn submit(State(a):State<App>,Path(id):Path<Uuid>,Form(f):Form<HashMap<String,String>>)->R<Html<String>>{
+    let uid=session_user(&a,required(&f,"session")?).await?;let r=load_owned(&a,id,uid).await?;
+    let version=required(&f,"version")?.parse::<i64>().map_err(|_|bad("version_invalid"))?;
+    if r.state!="OPEN"||r.version!=version{return Err(conflict())}
+    let comment=required(&f,"comment")?.trim();if comment.is_empty()||comment.chars().count()>2000{return Err(bad("comment_required"))}
+    let mut corrected=json!({});
+    for (key,_) in field_list(&r.document_type) {let s=f.get(*key).ok_or_else(||bad("missing_field"))?.trim();if s.chars().count()>4000{return Err(bad("field_too_long"))}
+        corrected[*key]=if *key=="amount_kopecks" {json!(s.parse::<i64>().map_err(|_|bad("amount_invalid"))?)}else if s.is_empty(){Value::Null}else{json!(s)};
+    }
+    corrected["document_type"]=json!(&r.document_type);validate_fields(&corrected)?;
+    let mut tx=a.db.begin().await.map_err(db_err)?;
+    let n=sqlx::query("UPDATE reviews SET corrected_fields=$1,comment=$2,editor_user_id=$3,version=version+1,state='SUBMITTED',submitted_at=now() WHERE id=$4 AND assigned_user_id=$3 AND version=$5 AND state='OPEN'")
+        .bind(&corrected).bind(comment).bind(uid).bind(id).bind(version).execute(&mut *tx).await.map_err(db_err)?.rows_affected();if n!=1{return Err(conflict())}
+    let event=wire::ReviewEvent{request_id:r.request_id.clone(),event_id:format!("{}--decision",r.request_id),kind:"DECISION".into(),review_id:id.to_string(),job_id:r.job_id.clone(),source_revision:r.source_revision as u64,source_sha256:r.original_sha256.clone(),document_type:r.document_type.clone(),editor_user_id:uid as u64,corrected_fields_json:corrected.to_string(),comment:comment.into(),url:link(&a,id),decision:"CONFIRMED".into()};
+    broker::enqueue(&mut tx,&event).await.map_err(db_err)?;tx.commit().await.map_err(db_err)?;
+    Ok(page("Сохранено",&format!("<h1>Исправления сохранены</h1><p>Документ передан на повторную проверку. CRM не изменялась.</p><a target=\"_top\" href=\"{}\">Вернуться к списку</a>",esc(&menu(&a)))))
+}
+async fn document(State(a):State<App>,Path(id):Path<Uuid>,Form(f):Form<HashMap<String,String>>)->R<Response>{
+    let uid=session_user(&a,required(&f,"session")?).await?;
+    let (filename,bytes):(String,Vec<u8>)=sqlx::query_as("SELECT filename,original FROM reviews WHERE id=$1 AND assigned_user_id=$2").bind(id).bind(uid).fetch_optional(&a.db).await.map_err(db_err)?.ok_or_else(missing)?;
+    let pdf=filename.to_ascii_lowercase().ends_with(".pdf");
+    // Only PDF is displayed inline. Never serve uploaded HTML or executable files.
+    let mime=if pdf{"application/pdf"}else{"application/octet-stream"};
+    let extension=if pdf{"pdf"}else { match filename.rsplit('.').next().unwrap_or("").to_ascii_lowercase().as_str(){"xlsx"=>"xlsx","xls"=>"xls","docx"=>"docx","doc"=>"doc","xml"=>"xml",_=>"bin"}};
+    let disposition=format!("{}; filename=\"original.{}\"",if pdf{"inline"}else{"attachment"},extension);
+    let mut res=Response::new(Body::from(bytes));res.headers_mut().insert(header::CONTENT_TYPE,HeaderValue::from_static(mime));res.headers_mut().insert(header::CONTENT_DISPOSITION,HeaderValue::from_str(&disposition).map_err(|_|bad("filename_invalid"))?);Ok(res)
+}
+async fn notify(a:&App,id:Uuid,uid:i64)->R<()> {
+    let _lock=a.oauth_lock.lock().await;let i=installed(a).await?.ok_or_else(remote)?;
+    let kind:String=sqlx::query_scalar("SELECT document_type FROM reviews WHERE id=$1").bind(id).fetch_one(&a.db).await.map_err(db_err)?;let url=link(a,id);let p=json!({"USER_ID":uid,"TYPE":"SYSTEM","MESSAGE":format!("СБИС: {} требует ручной проверки. [URL={}]Открыть документ[/URL]",label_kind(&kind),url),"TAG":format!("sbis-review-{}",id)});
+    let mut v=rest_raw(a,"im.notify",&i.access_token,p.clone()).await?;
+    if strv(&v,"error")=="expired_token"{
+        let (access,refresh_token)=refresh(a,&i.refresh_token,&i.member_id).await?;
+        sqlx::query("UPDATE b24_install SET access_token=$1,refresh_token=$2,updated_at=now() WHERE singleton=true").bind(&access).bind(refresh_token).execute(&a.db).await.map_err(db_err)?;
+        v=rest_raw(a,"im.notify",&access,p).await?;
+    }
+    let result=rest_result(v)?;if result.as_i64().unwrap_or(0)>0||result.as_str().and_then(|s|s.parse::<i64>().ok()).unwrap_or(0)>0{Ok(())}else{Err(remote())}
+}
+async fn worker_once(a:&App)->R<()> {
+    sqlx::query("DELETE FROM sessions WHERE expires_at<now()").execute(&a.db).await.map_err(db_err)?;
+    if !a.notify_enabled || installed(a).await?.is_none(){return Ok(())}
+    let jobs:Vec<(Uuid,i64)>=sqlx::query_as("SELECT id,assigned_user_id FROM reviews WHERE notify_state='PENDING' AND notify_next<=now() AND state='OPEN' ORDER BY created_at LIMIT 10").fetch_all(&a.db).await.map_err(db_err)?;
+    for (id,uid) in jobs {
+        let ok=notify(a,id,uid).await.is_ok();
+        if ok{sqlx::query("UPDATE reviews SET notify_state='SENT',notify_error=NULL,notify_attempts=notify_attempts+1 WHERE id=$1").bind(id).execute(&a.db).await.map_err(db_err)?;}
+        else{sqlx::query("UPDATE reviews SET notify_attempts=notify_attempts+1,notify_state=CASE WHEN notify_attempts+1>=10 THEN 'FAILED' ELSE 'PENDING' END,notify_next=now()+interval '5 minutes',notify_error='bitrix_request_failed' WHERE id=$1").bind(id).execute(&a.db).await.map_err(db_err)?;}
+    }Ok(())
+}
+async fn health(State(a):State<App>)->R<Json<Value>>{let _:i32=sqlx::query_scalar("SELECT 1").fetch_one(&a.db).await.map_err(db_err)?;Ok(Json(json!({"status":"ok","service":"sbis-review-service"})))}
+async fn install_js()->Response{([(header::CONTENT_TYPE,"application/javascript; charset=utf-8")],"BX24.init(function(){ BX24.installFinish(); });").into_response()}
+#[tokio::main]
+async fn main()->anyhow::Result<()> {
+    let portal=env::var("B24_PORTAL")?;let base=env::var("PUBLIC_BASE_URL")?;let client_id=env::var("B24_CLIENT_ID")?;let client_secret=env::var("B24_CLIENT_SECRET")?;
+    anyhow::ensure!(portal=="relits.bitrix24.ru","unexpected portal");
+    anyhow::ensure!(base=="https://idai.kenreskenres7772023777.netcraze.link/sbis-review/","unexpected base URL");
+    anyhow::ensure!(client_id.starts_with("local.")&&valid_id(&client_id)&&!client_secret.is_empty(),"invalid credentials/configuration");
+    let db=PgPoolOptions::new().max_connections(8).connect(&env::var("DATABASE_URL")?).await?;
+    sqlx::raw_sql(include_str!("schema.sql")).execute(&db).await?;
+    let _:Option<String>=sqlx::query_scalar("SELECT request_id FROM reviews LIMIT 1").fetch_optional(&db).await?; // refuse legacy v0.1 schema
+    let a=App{db,http:reqwest::Client::builder().redirect(reqwest::redirect::Policy::none()).timeout(Duration::from_secs(20)).build()?,portal,base,client_id,client_secret,notify_enabled:env::var("NOTIFY_ENABLED").ok().as_deref()==Some("YES"),oauth_lock:Arc::new(Mutex::new(()))};
+    let aw=a.clone();tokio::spawn(async move{loop{if worker_once(&aw).await.is_err(){eprintln!("notification worker operation failed")}tokio::time::sleep(Duration::from_secs(30)).await;}});
+    broker::start(a.clone())?;
+    let router=Router::new().route("/",get(app_get).post(app_post)).route("/health",get(health)).route("/install.js",get(install_js))
+        .route("/submit/{id}",post(submit)).route("/document/{id}",post(document)).layer(DefaultBodyLimit::max(1024*1024))
+        .layer(middleware::from_fn_with_state(a.clone(),headers)).with_state(a);
+    let listener=tokio::net::TcpListener::bind("127.0.0.1:8091").await?;println!("sbis-review-service listening on 127.0.0.1:8091");axum::serve(listener,router).await?;Ok(())
+}
+#[cfg(test)]mod tests{use super::*;
+    #[test]fn basic_bank_checksum(){assert!(account_checksum("044525411","40702810606470000072",false));assert!(account_checksum("044525411","30101810145250000411",true));assert!(!account_checksum("044525411","40702810606470000073",false));}
+    #[test]fn basic_contract(){let mut v=json!({"document_type":"contract","own_number":"D-1","own_date":"2026-12-14","our_name":"A","our_inn":"3000011270","counterparty_name":"B","counterparty_inn":"3015115916","amount_rub":null,"valid_to":null});assert!(validate_fields(&v).is_ok());v["document_type"]=json!("supplement");assert!(validate_fields(&v).is_err());v["base_number"]=json!("BASE");assert!(validate_fields(&v).is_ok());}
+    #[test]fn basic_escape(){assert_eq!(esc("<\"'&>"),"&lt;&quot;&#39;&amp;&gt;");}
+    #[test]fn basic_input(){let mut v=json!({"document_type":"invoice","invoice_number":"122-АЛ","invoice_date":"2026-12-09","amount_kopecks":29934000,"currency":"RUB","supplier_inn":"3015115916","payer_inn":"3000011270","supplier_bank":"ВТБ","supplier_bik":"044525411","supplier_account":"40702810606470000072","supplier_corr_account":"30101810145250000411"});assert!(validate_fields(&v).is_ok());v["invoice_date"]=json!("2026-02-31");assert!(validate_fields(&v).is_err());}
+}
