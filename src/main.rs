@@ -1,6 +1,6 @@
 use axum::{
     body::Body,
-    extract::{DefaultBodyLimit, Form, Path, State},
+    extract::{DefaultBodyLimit, Form, Path, Query, State},
     http::{header, HeaderMap, HeaderValue, StatusCode},
     middleware::{self, Next},
     response::{Html, IntoResponse, Response},
@@ -69,7 +69,6 @@ fn required<'a>(m:&'a HashMap<String,String>,k:&str)->R<&'a str> {m.get(k).map(S
 fn valid_app_code(s:&str)->bool {s.starts_with("local.") && s.len()>6 && s.len()<=160 && s.bytes().all(|b|b.is_ascii_alphanumeric()||b==b'.'||b==b'_')}
 fn app_code(a:&App)->R<&str>{a.app_code.get().map(String::as_str).ok_or_else(||ErrApi(StatusCode::SERVICE_UNAVAILABLE,"app_not_installed"))}
 fn link(a:&App,id:Uuid)->R<String> {Ok(format!("https://{}/marketplace/view/{}/?params%5Breview_id%5D={}",a.portal,app_code(a)?,id))}
-fn menu(a:&App)->R<String> {Ok(format!("https://{}/marketplace/view/{}/",a.portal,app_code(a)?))}
 fn webhook_url(raw:&str,portal:&str)->Option<reqwest::Url>{
     let mut u=reqwest::Url::parse(raw).ok()?;
     if u.scheme()!="https"||u.host_str()!=Some(portal)||u.port().is_some()||!u.username().is_empty()||u.password().is_some()||u.query().is_some()||u.fragment().is_some(){return None}
@@ -83,7 +82,7 @@ async fn headers(State(a):State<App>, req:axum::extract::Request,next:Next)->Res
     h.insert(header::CACHE_CONTROL,HeaderValue::from_static("no-store"));
     h.insert("referrer-policy",HeaderValue::from_static("no-referrer"));
     h.insert("x-content-type-options",HeaderValue::from_static("nosniff"));
-    let csp=format!("default-src 'none'; script-src 'self' https://api.bitrix24.com; style-src 'unsafe-inline'; frame-ancestors https://{}; form-action 'self'; base-uri 'none'",a.portal);
+    let csp=format!("default-src 'none'; script-src 'self' https://api.bitrix24.com; style-src 'unsafe-inline'; connect-src 'self'; frame-ancestors https://{}; form-action 'self'; base-uri 'none'",a.portal);
     if let Ok(v)=HeaderValue::from_str(&csp){h.insert("content-security-policy",v);}
     res
 }
@@ -103,7 +102,7 @@ fn rest_result(v:Value)->R<Value>{ if v.get("error").is_some(){Err(remote())}els
 async fn rest(a:&App,m:&str,t:&str,p:Value)->R<Value>{rest_result(rest_raw(a,m,t,p).await?)}
 async fn token_app_code(a:&App,token:&str)->R<String> {
     let info=rest(a,"app.info",token,json!({})).await?;
-    let code=strv(&info,"CODE");if !valid_app_code(code){return Err(denied())} Ok(code.into())
+    let code=strv(&info,"CODE");if !valid_app_code(code){eprintln!("[B24] app.info returned no valid local CODE");return Err(denied())} Ok(code.into())
 }
 async fn current(a:&App,token:&str)->R<i64>{
     let u=rest(a,"user.current",token,json!({})).await?;
@@ -130,33 +129,53 @@ async fn install(a:&App,token:&str)->R<()> {
 async fn app_get()->Html<&'static str>{Html(include_str!("../assets/index.html"))}
 async fn app_post()->Html<&'static str>{app_get().await}
 async fn index_js()->Response{([(header::CONTENT_TYPE,"application/javascript; charset=utf-8")],include_str!("../assets/review-index.js")).into_response()}
-async fn auth_post(State(a):State<App>,Form(f):Form<HashMap<String,String>>)->Response {
-    match auth_page(&a,&f).await {
+// Same login contract as the working ID-Control: JSON token -> verified user -> cookie.
+#[derive(serde::Deserialize)]
+struct BitrixStart { domain: String, access_token: String }
+async fn auth_post(State(a):State<App>,Json(f):Json<BitrixStart>)->R<Response> {
+    if f.domain.trim().to_ascii_lowercase()!=a.portal || !(12..=4096).contains(&f.access_token.len()) {return Err(denied())}
+    let uid=current(&a,&f.access_token).await?;
+    let session=make_session(&a,uid).await?;
+    // Registration of links is separate from authentication. A REST placement
+    // failure must not block a verified employee from opening their cabinet.
+    if a.app_code.get().is_none() {
+        let service=a.clone(); let token=f.access_token;
+        tokio::spawn(async move {
+            match install(&service,&token).await {
+                Ok(())=>println!("[B24] REST_APP_URI registration OK"),
+                Err(e)=>eprintln!("[B24] REST_APP_URI registration not completed: {}",e.1),
+            }
+        });
+    }
+    let mut res=Json(json!({"ok":true,"user_id":uid})).into_response();
+    let cookie=format!("__Secure-sbis_review_session={session}; Path=/sbis-review/; Max-Age=900; Secure; HttpOnly; SameSite=None; Partitioned");
+    res.headers_mut().insert(header::SET_COOKIE,HeaderValue::from_str(&cookie).map_err(|_|denied())?);
+    Ok(res)
+}
+fn review_cookie(h:&HeaderMap)->R<&str>{
+    h.get_all(header::COOKIE).iter().filter_map(|v|v.to_str().ok())
+        .flat_map(|v|v.split(';')).filter_map(|v|v.trim().split_once('='))
+        .find(|(k,_)|*k=="__Secure-sbis_review_session").map(|(_,v)|v).ok_or_else(denied)
+}
+async fn cabinet(State(a):State<App>,Query(q):Query<HashMap<String,String>>,h:HeaderMap)->Response {
+    match cabinet_page(&a,&q,&h).await {
         Ok(html)=>html.into_response(),
-        Err(e)=>(e.0,page("СБИС — вход",&format!("<h1>Не удалось войти</h1><p>Код: {}</p><p>Откройте приложение повторно из меню Битрикс24. Подробности REST-запроса — в журнале review-service.</p>",esc(e.1)))).into_response(),
+        Err(e)=>(e.0,page("СБИС — вход",&format!("<h1>Не удалось открыть кабинет</h1><p>Код: {}</p><p><a href=\"{}\">Войти через Битрикс24</a></p>",esc(e.1),esc(&a.base)))).into_response(),
     }
 }
-async fn auth_page(a:&App,f:&HashMap<String,String>)->R<Html<String>> {
-    if required(f,"DOMAIN")?!=a.portal.as_str(){return Err(denied())}
-    let t=required(f,"AUTH_ID")?;
-    let uid=current(a,t).await?;
-    // Registration is an administrator operation, separate from ordinary user login.
-    let registration_error=if a.app_code.get().is_none(){install(a,t).await.err()}else{None};
-    if let Some(code)=a.app_code.get(){if token_app_code(a,t).await?!=code.as_str(){return Err(denied())}}
-    let opts:Value=serde_json::from_str(f.get("PLACEMENT_OPTIONS").map(String::as_str).unwrap_or("{}")).map_err(|_|bad("invalid_placement_options"))?;
-    if let Some(id)=opts.get("review_id").and_then(Value::as_str){
-        if a.app_code.get().is_none(){return Err(ErrApi(StatusCode::SERVICE_UNAVAILABLE,"app_not_installed"))}
+async fn cabinet_page(a:&App,q:&HashMap<String,String>,h:&HeaderMap)->R<Html<String>> {
+    let session=review_cookie(h)?;
+    let uid=session_user(a,session).await?;
+    if let Some(id)=q.get("review_id") {
         let id=Uuid::parse_str(id).map_err(|_|missing())?;
         let r=load_owned(a,id,uid).await?;
-        let session=make_session(a,uid).await?;
-        return Ok(edit_page(a,&r,&session))
+        return Ok(edit_page(a,&r,session));
     }
     let rows:Vec<ListRow>=sqlx::query_as("SELECT id,job_id,reason,state,filename FROM reviews WHERE assigned_user_id=$1 ORDER BY created_at DESC LIMIT 200").bind(uid).fetch_all(&a.db).await.map_err(db_err)?;
-    let mut html=format!("<h1>Мои документы</h1><p>Пользователь №{}. Последние 200 заданий.</p>",uid);
-    if let Some(e)=registration_error {html.push_str(&format!("<p class=\"note\">Вход выполнен. Регистрация ссылок REST_APP_URI не завершена: {}. Уведомления и приём новых заданий ожидают регистрации администратором. Подробности — в журнале сервиса.</p>",esc(e.1)));}
+    let mut html=format!("<h1>СБИС — ручная проверка</h1><h2>Мои документы</h2><p>Пользователь №{}. Последние 200 заданий.</p>",uid);
+    if a.app_code.get().is_none(){html.push_str("<p class=\"note\">Вход выполнен. Регистрация ссылок для уведомлений ещё не подтверждена. Обновите список через несколько секунд; при ошибке обратитесь к администратору.</p>");}
     if rows.is_empty(){html.push_str("<p>Нет назначенных документов.</p>")}
-    for r in rows {html.push_str(&format!("<section><b>{}</b> · {}<p>{}</p><small>{}</small>",esc(&r.filename),esc(&r.state),esc(&r.reason),esc(&r.job_id)));if let Ok(url)=link(a,r.id){html.push_str(&format!("<p><a target=\"_top\" href=\"{}\">Открыть документ</a></p>",esc(&url)))}html.push_str("</section>")}
-    if a.app_code.get().is_some() && f.get("INSTALL").map(String::as_str)==Some("1") {html.push_str(&format!("<script src=\"https://api.bitrix24.com/api/v1/\"></script><script src=\"{}install.js\"></script>",esc(&a.base)));}
+    for r in rows {html.push_str(&format!("<section><b>{}</b> · {}<p>{}</p><small>{}</small><p><a href=\"{}cabinet?review_id={}\">Открыть документ</a></p></section>",esc(&r.filename),esc(&r.state),esc(&r.reason),esc(&r.job_id),esc(&a.base),r.id));}
     Ok(page("Мои документы",&html))
 }
 #[derive(sqlx::FromRow)]
@@ -231,7 +250,7 @@ async fn submit(State(a):State<App>,Path(id):Path<Uuid>,Form(f):Form<HashMap<Str
         .bind(&corrected).bind(comment).bind(uid).bind(id).bind(version).execute(&mut *tx).await.map_err(db_err)?.rows_affected();if n!=1{return Err(conflict())}
     let event=wire::ReviewEvent{request_id:r.request_id.clone(),event_id:format!("{}--decision",r.request_id),kind:"DECISION".into(),review_id:id.to_string(),job_id:r.job_id.clone(),source_revision:r.source_revision as u64,source_sha256:r.original_sha256.clone(),document_type:r.document_type.clone(),editor_user_id:uid as u64,corrected_fields_json:corrected.to_string(),comment:comment.into(),url:link(&a,id)?,decision:"CONFIRMED".into()};
     broker::enqueue(&mut tx,&event).await.map_err(db_err)?;tx.commit().await.map_err(db_err)?;
-    Ok(page("Сохранено",&format!("<h1>Исправления сохранены</h1><p>Документ передан на повторную проверку. CRM не изменялась.</p><a target=\"_top\" href=\"{}\">Вернуться к списку</a>",esc(&menu(&a)?))))
+    Ok(page("Сохранено",&format!("<h1>Исправления сохранены</h1><p>Документ передан на повторную проверку. CRM не изменялась.</p><a href=\"{}\">Вернуться к списку</a>",esc(&format!("{}cabinet",a.base)))))
 }
 async fn document(State(a):State<App>,Path(id):Path<Uuid>,Form(f):Form<HashMap<String,String>>)->R<Response>{
     let uid=session_user(&a,required(&f,"session")?).await?;
@@ -283,7 +302,7 @@ async fn main()->anyhow::Result<()> {
     let a=App{db,http:reqwest::Client::builder().redirect(reqwest::redirect::Policy::none()).timeout(Duration::from_secs(20)).build()?,portal,base,app_code,webhook,notify_enabled,install_lock:Arc::new(Mutex::new(()))};
     let aw=a.clone();tokio::spawn(async move{loop{if worker_once(&aw).await.is_err(){eprintln!("notification worker operation failed")}tokio::time::sleep(Duration::from_secs(30)).await;}});
     broker::start(a.clone())?;
-    let router=Router::new().route("/",get(app_get).post(app_post)).route("/health",get(health)).route("/install.js",get(install_js)).route("/assets/review-index.js",get(index_js)).route("/auth/bitrix",post(auth_post))
+    let router=Router::new().route("/",get(app_get).post(app_post)).route("/health",get(health)).route("/install.js",get(install_js)).route("/assets/review-index.js",get(index_js)).route("/auth/bitrix",post(auth_post)).route("/cabinet",get(cabinet))
         .route("/submit/{id}",post(submit)).route("/document/{id}",post(document)).layer(DefaultBodyLimit::max(1024*1024))
         .layer(middleware::from_fn_with_state(a.clone(),headers)).with_state(a);
     let listener=tokio::net::TcpListener::bind("127.0.0.1:8091").await?;println!("sbis-review-service listening on 127.0.0.1:8091");axum::serve(listener,router).await?;Ok(())

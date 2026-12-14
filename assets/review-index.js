@@ -1,31 +1,70 @@
+// Client bootstrap for Bitrix24. Inspired by BX24.init + user.current example.
+// The login/email obtained in JavaScript is ONLY for display. Authentication
+// is completed by the Rust server calling user.current independently.
 (function () {
-    'use strict';
-    const base = '/sbis-review/';
-    const portal = 'relits.bitrix24.ru';
-    const status = document.getElementById('review-login-status');
-    function say(text) { if (status) status.textContent = text; }
-    let started = false, installing = false;
-    function start() {
-        if (started) return;
-        started = true;
-        say('Проверка сотрудника в Битрикс24…');
-        BX24.callMethod('user.current', {}, function (result) {
-            if (result.error()) { say('Битрикс24 не подтвердил пользователя: ' + String(result.error())); return; }
-            const auth = BX24.getAuth();
-            if (!auth || !auth.access_token || auth.domain !== portal) { say('Не удалось получить авторизацию нашего портала. Откройте приложение заново.'); return; }
-            let options = {};
-            try { const info = BX24.placement.info(); options = info && info.options || {}; } catch (_) {}
-            const form = document.createElement('form');
-            form.method = 'POST'; form.action = base + 'auth/bitrix';
-            const values = { DOMAIN: auth.domain, AUTH_ID: auth.access_token, PLACEMENT_OPTIONS: JSON.stringify(options), INSTALL: installing ? '1' : '0' };
-            Object.keys(values).forEach(function (key) {
-                const input = document.createElement('input'); input.type = 'hidden'; input.name = key; input.value = values[key]; form.appendChild(input);
-            });
-            document.body.appendChild(form); form.submit();
-        });
-    }
-    if (window.self === window.top) { say('Откройте приложение из меню Битрикс24.'); return; }
-    if (typeof BX24 === 'undefined') { say('Не загрузился SDK Битрикс24.'); return; }
-    BX24.install(function () { installing = true; });
-    BX24.init(function () { start(); });
+  'use strict';
+  var status = document.getElementById('status');
+  var help = document.getElementById('help');
+  var stopped = false;
+  var timeout = null;
+
+  function fail(message) {
+    if (stopped) return;
+    stopped = true;
+    if (timeout) clearTimeout(timeout);
+    status.textContent = message;
+    help.textContent = 'Откройте приложение в Bitrix24. Если вход не завершается, проверьте настройки iframe и cookie для сайта приложения.';
+  }
+
+  function redirectToReview(auth) {
+    // Never trust a user ID, email or login supplied by browser JavaScript.
+    // Rust checks the OAuth token against the configured Bitrix24 portal.
+    fetch('/sbis-review/auth/bitrix', {
+      method: 'POST', credentials: 'same-origin',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ domain: auth.domain, access_token: auth.access_token })
+    }).then(function (response) {
+      if (!response.ok) throw new Error('HTTP ' + response.status);
+      return response.json();
+    }).then(function (data) {
+      if (!data.ok) throw new Error('Bitrix24 не подтвердил личность');
+      if (stopped) return;
+      stopped = true;
+      clearTimeout(timeout);
+      // Stay inside the Bitrix24 iframe, now backed by a verified server cookie.
+      var target = '/sbis-review/cabinet';
+      try {
+        var info = BX24.placement.info();
+        var options = info && info.options;
+        if (typeof options === 'string') options = JSON.parse(options);
+        if (options && options.review_id) target += '?review_id=' + encodeURIComponent(options.review_id);
+      } catch (_) { /* ordinary menu launch */ }
+      window.location.replace(target);
+    }).catch(function (err) { fail('Ошибка входа: ' + err.message); });
+  }
+
+  if (window.self === window.top) { fail('Запустите приложение из меню Bitrix24.'); return; }
+  if (typeof BX24 === 'undefined') { fail('Библиотека Bitrix24 не загрузилась.'); return; }
+  timeout = setTimeout(function () { fail('Нет ответа от Bitrix24.'); }, 15000);
+
+  // One shared entrypoint for initial app installation and regular launches.
+  // During installation installFinish completes the portal-wide setup.
+  // Bitrix24 ignores this call on ordinary launches of an installed app.
+  BX24.init(function () {
+    if (stopped) return;
+    BX24.installFinish();
+    BX24.callMethod('user.current', {}, function (result) {
+      if (stopped) return;
+      if (result.error()) { fail('Bitrix24 не вернул текущего сотрудника.'); return; }
+      var user = result.data() || {};
+      var login = user.EMAIL || user.PERSONAL_PHONE || user.PHONE || user.LOGIN || user.ID;
+      status.textContent = 'Проверяем доступ сотрудника: ' + (user.NAME || login || 'Bitrix24') + '…';
+      var auth = BX24.getAuth();
+      if (!auth || !auth.access_token || !auth.domain) {
+        fail('Нет действующих данных авторизации Bitrix24. Переоткройте приложение.');
+        return;
+      }
+      redirectToReview(auth);
+    });
+  });
 })();
