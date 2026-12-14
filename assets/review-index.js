@@ -16,7 +16,15 @@
     help.textContent = 'Откройте приложение в Bitrix24. Если вход не завершается, проверьте настройки iframe и cookie для сайта приложения.';
   }
 
+  function step(label) {
+    if (stopped) return;
+    if (timeout) clearTimeout(timeout);
+    status.textContent = label;
+    timeout = setTimeout(function () { fail('Тайм-аут: ' + label); }, 30000);
+  }
+
   function redirectToReview(auth) {
+    step('Серверная проверка пользователя (POST /auth/bitrix)');
     // Never trust a user ID, email or login supplied by browser JavaScript.
     // Rust checks the OAuth token against the configured Bitrix24 portal.
     fetch('/sbis-review/auth/bitrix', {
@@ -44,15 +52,23 @@
   }
 
   if (window.self === window.top) { fail('Запустите приложение из меню Bitrix24.'); return; }
-  if (typeof BX24 === 'undefined') { fail('Библиотека Bitrix24 не загрузилась.'); return; }
-  timeout = setTimeout(function () { fail('Нет ответа от Bitrix24.'); }, 15000);
+  if (typeof BX24 === 'undefined' || !BX24) { fail('Библиотека Bitrix24 не загрузилась.'); return; }
+  step('Ожидание BX24.init — данные родительского фрейма');
 
-  // One shared entrypoint for initial app installation and regular launches.
-  // During installation installFinish completes the portal-wide setup.
-  // Bitrix24 ignores this call on ordinary launches of an installed app.
-  BX24.init(function () {
+  // First-user installation must complete before init callbacks are released.
+  try {
+    BX24.install(function () {
+      if (stopped) return;
+      step('Первый запуск: BX24.installFinish');
+      try { BX24.installFinish(); }
+      catch (_) { fail('Не удалось завершить первый запуск (BX24.installFinish).'); }
+    });
+    BX24.init(function () {
     if (stopped) return;
-    BX24.installFinish();
+    step('Получение сотрудника: user.current');
+    // Also complete the portal-wide installation wizard if this is its page.
+    try { BX24.installFinish(); }
+    catch (_) { fail('Ошибка завершения установки приложения.'); return; }
     BX24.callMethod('user.current', {}, function (result) {
       if (stopped) return;
       if (result.error()) { fail('Bitrix24 не вернул текущего сотрудника.'); return; }
@@ -66,5 +82,6 @@
       }
       redirectToReview(auth);
     });
-  });
+    });
+  } catch (_) { fail('Ошибка инициализации SDK Bitrix24.'); }
 })();
