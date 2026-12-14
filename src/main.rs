@@ -12,8 +12,7 @@ use chrono::NaiveDate;
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use sqlx::{postgres::PgPoolOptions, PgPool};
-use std::{collections::HashMap, env, sync::Arc, time::Duration};
-use subtle::ConstantTimeEq;
+use std::{collections::HashMap, env, sync::{Arc, OnceLock}, time::Duration};
 use tokio::sync::Mutex;
 use uuid::Uuid;
 
@@ -46,9 +45,8 @@ fn label_kind(kind:&str)->&'static str {match kind {"invoice"=>"Счёт","contr
 #[derive(Clone)]
 struct App {
     db: PgPool, http: reqwest::Client, portal: String, base: String,
-    client_id: String, client_secret: String, notify_enabled: bool,
-    // Single process; serialize token rotation and installation.
-    oauth_lock: Arc<Mutex<()>>,
+    app_code: Arc<OnceLock<String>>, webhook: Option<reqwest::Url>, notify_enabled: bool,
+    install_lock: Arc<Mutex<()>>,
 }
 #[derive(Debug)]
 struct ErrApi(StatusCode, &'static str);
@@ -63,14 +61,22 @@ fn conflict() -> ErrApi { ErrApi(StatusCode::CONFLICT,"state_or_version_conflict
 fn db_err(_: sqlx::Error) -> ErrApi { eprintln!("database operation failed"); ErrApi(StatusCode::INTERNAL_SERVER_ERROR,"database_error") }
 fn remote() -> ErrApi { ErrApi(StatusCode::BAD_GATEWAY,"bitrix_request_failed") }
 fn digest(b: &[u8]) -> String { format!("{:x}", Sha256::digest(b)) }
-fn equal_secret(a: &str,b: &str) -> bool { let x:[u8;32]=Sha256::digest(a.as_bytes()).into(); let y:[u8;32]=Sha256::digest(b.as_bytes()).into(); bool::from(x.ct_eq(&y)) }
 fn esc(s: &str) -> String { s.replace('&',"&amp;").replace('<',"&lt;").replace('>',"&gt;").replace('"',"&quot;").replace('\'',"&#39;") }
 fn scalar(v: &Value) -> String { match v {Value::String(s)=>s.clone(),Value::Number(n)=>n.to_string(),_=>String::new()} }
 fn strv<'a>(v:&'a Value,k:&str)->&'a str {v.get(k).and_then(Value::as_str).unwrap_or("")}
 fn valid_id(s:&str)->bool {!s.is_empty() && s.len()<=160 && s.bytes().all(|c|c.is_ascii_alphanumeric() || b"-_: .".contains(&c)) && !s.contains(' ')}
 fn required<'a>(m:&'a HashMap<String,String>,k:&str)->R<&'a str> {m.get(k).map(String::as_str).filter(|s|!s.is_empty()).ok_or_else(denied)}
-fn link(a:&App,id:Uuid)->String {format!("https://{}/marketplace/view/{}/?params%5Breview_id%5D={}",a.portal,a.client_id,id)}
-fn menu(a:&App)->String {format!("https://{}/marketplace/view/{}/",a.portal,a.client_id)}
+fn valid_app_code(s:&str)->bool {s.starts_with("local.") && s.len()>6 && s.len()<=160 && s.bytes().all(|b|b.is_ascii_alphanumeric()||b==b'.'||b==b'_')}
+fn app_code(a:&App)->R<&str>{a.app_code.get().map(String::as_str).ok_or_else(||ErrApi(StatusCode::SERVICE_UNAVAILABLE,"app_not_installed"))}
+fn link(a:&App,id:Uuid)->R<String> {Ok(format!("https://{}/marketplace/view/{}/?params%5Breview_id%5D={}",a.portal,app_code(a)?,id))}
+fn menu(a:&App)->R<String> {Ok(format!("https://{}/marketplace/view/{}/",a.portal,app_code(a)?))}
+fn webhook_url(raw:&str,portal:&str)->Option<reqwest::Url>{
+    let mut u=reqwest::Url::parse(raw).ok()?;
+    if u.scheme()!="https"||u.host_str()!=Some(portal)||u.port().is_some()||!u.username().is_empty()||u.password().is_some()||u.query().is_some()||u.fragment().is_some(){return None}
+    let parts:Vec<&str>=u.path().trim_end_matches('/').split('/').collect();
+    if parts.len()!=4||parts[0]!=""||parts[1]!="rest"||parts[2].is_empty()||!parts[2].bytes().all(|x|x.is_ascii_digit())||parts[3].is_empty()||!parts[3].bytes().all(|x|x.is_ascii_alphanumeric()||x==b'_'||x==b'-'){return None}
+    let path=format!("{}/",u.path().trim_end_matches('/'));u.set_path(&path);Some(u)
+}
 
 async fn headers(State(a):State<App>, req:axum::extract::Request,next:Next)->Response {
     let mut res=next.run(req).await; let h=res.headers_mut();
@@ -88,56 +94,40 @@ async fn rest_raw(a:&App,method:&str,token:&str,mut params:Value)->R<Value>{
 }
 fn rest_result(v:Value)->R<Value>{ if v.get("error").is_some(){Err(remote())}else{v.get("result").cloned().ok_or_else(remote)} }
 async fn rest(a:&App,m:&str,t:&str,p:Value)->R<Value>{rest_result(rest_raw(a,m,t,p).await?)}
-async fn verify_app(a:&App,token:&str)->R<()> {
-    let app=rest(a,"app.info",token,json!({})).await?;
-    if strv(&app,"CODE")!=a.client_id {return Err(denied())} Ok(())
+async fn token_app_code(a:&App,token:&str)->R<String> {
+    let info=rest(a,"app.info",token,json!({})).await?;
+    let code=strv(&info,"CODE");if !valid_app_code(code){return Err(denied())} Ok(code.into())
 }
 async fn current(a:&App,token:&str)->R<i64>{
     let u=rest(a,"user.current",token,json!({})).await?;
     if matches!(u.get("ACTIVE"),Some(Value::Bool(false))) || strv(&u,"ACTIVE")=="N" {return Err(denied())}
     scalar(&u["ID"]).parse::<i64>().ok().filter(|n|*n>0).ok_or_else(denied)
 }
-#[derive(sqlx::FromRow)]
-struct Install {member_id:String,application_token:String,access_token:String,refresh_token:String}
-async fn installed(a:&App)->R<Option<Install>>{
-    sqlx::query_as("SELECT member_id,application_token,access_token,refresh_token FROM b24_install WHERE singleton=true").fetch_optional(&a.db).await.map_err(db_err)
-}
-async fn refresh(a:&App,refresh_token:&str,member:&str)->R<(String,String)> {
-    let v=a.http.get("https://oauth.bitrix.info/oauth/token/").query(&[
-        ("grant_type","refresh_token"),("client_id",a.client_id.as_str()),("client_secret",a.client_secret.as_str()),("refresh_token",refresh_token)
-    ]).send().await.map_err(|_|remote())?.json::<Value>().await.map_err(|_|remote())?;
-    if v.get("error").is_some() || strv(&v,"member_id")!=member || strv(&v,"client_endpoint")!=format!("https://{}/rest/",a.portal) {return Err(denied())}
-    let (t,r)=(strv(&v,"access_token"),strv(&v,"refresh_token")); if t.is_empty()||r.is_empty(){return Err(remote())} Ok((t.into(),r.into()))
-}
 async fn install(a:&App,f:&HashMap<String,String>)->R<Html<String>>{
-    let _guard=a.oauth_lock.lock().await;
+    let _guard=a.install_lock.lock().await;
     let token=required(f,"AUTH_ID")?;
-    verify_app(a,token).await?;
+    let code=token_app_code(a,token).await?;
+    if a.app_code.get().is_some_and(|old|old!=&code){return Err(denied())}
+    current(a,token).await?;
     if rest(a,"user.admin",token,json!({})).await?!=json!(true){return Err(denied())}
-    let member=required(f,"member_id")?; let application_token=required(f,"APPLICATION_TOKEN")?;
-    if let Some(old)=installed(a).await? {
-        if old.member_id!=member || !equal_secret(&old.application_token,application_token) {return Err(denied())}
-    }
-    // OAuth exchange proves that the provided refresh token belongs to this client and portal.
-    let (access,refresh_token)=refresh(a,required(f,"REFRESH_ID")?,member).await?;
-    verify_app(a,&access).await?;
-    if rest(a,"user.admin",&access,json!({})).await?!=json!(true){return Err(denied())}
-    let p=rest(a,"placement.get",&access,json!({})).await?;
-    let existing=p.as_array().ok_or_else(remote)?.iter().find(|r|strv(r,"placement")=="REST_APP_URI");
-    if let Some(r)=existing { if strv(r,"handler")!=a.base {return Err(conflict())} }
-    else if rest(a,"placement.bind",&access,json!({"PLACEMENT":"REST_APP_URI","HANDLER":a.base})).await?!=json!(true){return Err(remote())}
-    sqlx::query("INSERT INTO b24_install(singleton,member_id,application_token,access_token,refresh_token) VALUES(true,$1,$2,$3,$4) ON CONFLICT(singleton) DO UPDATE SET access_token=EXCLUDED.access_token,refresh_token=EXCLUDED.refresh_token,updated_at=now()")
-        .bind(member).bind(application_token).bind(access).bind(refresh_token).execute(&a.db).await.map_err(db_err)?;
-    Ok(page("Установка",&format!("<h1>Приложение зарегистрировано</h1><p>REST_APP_URI подключён. Завершение установки в Битрикс24.</p><script src=\"https://api.bitrix24.com/api/v1/\"></script><script src=\"{}install.js\"></script>",esc(&a.base))))
+    let placements=rest(a,"placement.get",token,json!({})).await?;
+    let existing=placements.as_array().ok_or_else(remote)?.iter().find(|r|strv(r,"placement")=="REST_APP_URI");
+    if let Some(r)=existing {if strv(r,"handler")!=a.base{return Err(conflict())}}
+    else if rest(a,"placement.bind",token,json!({"PLACEMENT":"REST_APP_URI","HANDLER":a.base})).await?!=json!(true){return Err(remote())}
+    // Pin the app code learned from Bitrix, never a browser-supplied code.
+    sqlx::query("INSERT INTO b24_app(singleton,app_code) VALUES(true,$1) ON CONFLICT(singleton) DO NOTHING").bind(&code).execute(&a.db).await.map_err(db_err)?;
+    let saved:String=sqlx::query_scalar("SELECT app_code FROM b24_app WHERE singleton=true").fetch_one(&a.db).await.map_err(db_err)?;
+    if saved!=code{return Err(denied())}
+    let _=a.app_code.set(code);
+    Ok(page("Установка",&format!("<h1>Приложение зарегистрировано</h1><p>REST_APP_URI подключён.</p><script src=\"https://api.bitrix24.com/api/v1/\"></script><script src=\"{}install.js\"></script>",esc(&a.base))))
 }
 async fn app_get()->Html<String>{page("СБИС — ручная проверка","<h1>Ручная проверка СБИС</h1><p>Откройте приложение или ссылку на документ внутри Битрикс24. Прямой вход не предоставляет доступ к документам.</p>")}
 async fn app_post(State(a):State<App>,Query(q):Query<HashMap<String,String>>,Form(f):Form<HashMap<String,String>>)->R<Html<String>>{
     let domain=q.get("DOMAIN").or_else(||f.get("DOMAIN")).map(String::as_str).unwrap_or("");
     if domain!=a.portal {return Err(denied())}
-    if q.get("action").map(String::as_str)==Some("install"){return install(&a,&f).await}
-    let i=installed(&a).await?.ok_or_else(denied)?;
-    if i.member_id!=required(&f,"member_id")? || !equal_secret(&i.application_token,required(&f,"APPLICATION_TOKEN")?) {return Err(denied())}
-    let t=required(&f,"AUTH_ID")?; verify_app(&a,t).await?;
+    if q.get("action").map(String::as_str)==Some("install")||a.app_code.get().is_none(){return install(&a,&f).await}
+    let t=required(&f,"AUTH_ID")?;
+    if token_app_code(&a,t).await?!=app_code(&a)?{return Err(denied())}
     let uid=current(&a,t).await?;
     let opts:Value=serde_json::from_str(f.get("PLACEMENT_OPTIONS").map(String::as_str).unwrap_or("{}")).map_err(|_|bad("invalid_placement_options"))?;
     if let Some(id)=opts.get("review_id").and_then(Value::as_str){
@@ -149,7 +139,7 @@ async fn app_post(State(a):State<App>,Query(q):Query<HashMap<String,String>>,For
     let rows:Vec<ListRow>=sqlx::query_as("SELECT id,job_id,reason,state,filename FROM reviews WHERE assigned_user_id=$1 ORDER BY created_at DESC LIMIT 200").bind(uid).fetch_all(&a.db).await.map_err(db_err)?;
     let mut html=format!("<h1>Мои документы</h1><p>Пользователь №{}. Последние 200 заданий.</p>",uid);
     if rows.is_empty(){html.push_str("<p>Нет назначенных документов.</p>")}
-    for r in rows {html.push_str(&format!("<section><b>{}</b> · {}<p>{}</p><small>{}</small><p><a target=\"_top\" href=\"{}\">Открыть документ</a></p></section>",esc(&r.filename),esc(&r.state),esc(&r.reason),esc(&r.job_id),esc(&link(&a,r.id))))}
+    for r in rows {html.push_str(&format!("<section><b>{}</b> · {}<p>{}</p><small>{}</small><p><a target=\"_top\" href=\"{}\">Открыть документ</a></p></section>",esc(&r.filename),esc(&r.state),esc(&r.reason),esc(&r.job_id),esc(&link(&a,r.id)?)))}
     Ok(page("Мои документы",&html))
 }
 #[derive(sqlx::FromRow)]
@@ -222,9 +212,9 @@ async fn submit(State(a):State<App>,Path(id):Path<Uuid>,Form(f):Form<HashMap<Str
     let mut tx=a.db.begin().await.map_err(db_err)?;
     let n=sqlx::query("UPDATE reviews SET corrected_fields=$1,comment=$2,editor_user_id=$3,version=version+1,state='SUBMITTED',submitted_at=now() WHERE id=$4 AND assigned_user_id=$3 AND version=$5 AND state='OPEN'")
         .bind(&corrected).bind(comment).bind(uid).bind(id).bind(version).execute(&mut *tx).await.map_err(db_err)?.rows_affected();if n!=1{return Err(conflict())}
-    let event=wire::ReviewEvent{request_id:r.request_id.clone(),event_id:format!("{}--decision",r.request_id),kind:"DECISION".into(),review_id:id.to_string(),job_id:r.job_id.clone(),source_revision:r.source_revision as u64,source_sha256:r.original_sha256.clone(),document_type:r.document_type.clone(),editor_user_id:uid as u64,corrected_fields_json:corrected.to_string(),comment:comment.into(),url:link(&a,id),decision:"CONFIRMED".into()};
+    let event=wire::ReviewEvent{request_id:r.request_id.clone(),event_id:format!("{}--decision",r.request_id),kind:"DECISION".into(),review_id:id.to_string(),job_id:r.job_id.clone(),source_revision:r.source_revision as u64,source_sha256:r.original_sha256.clone(),document_type:r.document_type.clone(),editor_user_id:uid as u64,corrected_fields_json:corrected.to_string(),comment:comment.into(),url:link(&a,id)?,decision:"CONFIRMED".into()};
     broker::enqueue(&mut tx,&event).await.map_err(db_err)?;tx.commit().await.map_err(db_err)?;
-    Ok(page("Сохранено",&format!("<h1>Исправления сохранены</h1><p>Документ передан на повторную проверку. CRM не изменялась.</p><a target=\"_top\" href=\"{}\">Вернуться к списку</a>",esc(&menu(&a)))))
+    Ok(page("Сохранено",&format!("<h1>Исправления сохранены</h1><p>Документ передан на повторную проверку. CRM не изменялась.</p><a target=\"_top\" href=\"{}\">Вернуться к списку</a>",esc(&menu(&a)?))))
 }
 async fn document(State(a):State<App>,Path(id):Path<Uuid>,Form(f):Form<HashMap<String,String>>)->R<Response>{
     let uid=session_user(&a,required(&f,"session")?).await?;
@@ -237,19 +227,17 @@ async fn document(State(a):State<App>,Path(id):Path<Uuid>,Form(f):Form<HashMap<S
     let mut res=Response::new(Body::from(bytes));res.headers_mut().insert(header::CONTENT_TYPE,HeaderValue::from_static(mime));res.headers_mut().insert(header::CONTENT_DISPOSITION,HeaderValue::from_str(&disposition).map_err(|_|bad("filename_invalid"))?);Ok(res)
 }
 async fn notify(a:&App,id:Uuid,uid:i64)->R<()> {
-    let _lock=a.oauth_lock.lock().await;let i=installed(a).await?.ok_or_else(remote)?;
-    let kind:String=sqlx::query_scalar("SELECT document_type FROM reviews WHERE id=$1").bind(id).fetch_one(&a.db).await.map_err(db_err)?;let url=link(a,id);let p=json!({"USER_ID":uid,"TYPE":"SYSTEM","MESSAGE":format!("СБИС: {} требует ручной проверки. [URL={}]Открыть документ[/URL]",label_kind(&kind),url),"TAG":format!("sbis-review-{}",id)});
-    let mut v=rest_raw(a,"im.notify",&i.access_token,p.clone()).await?;
-    if strv(&v,"error")=="expired_token"{
-        let (access,refresh_token)=refresh(a,&i.refresh_token,&i.member_id).await?;
-        sqlx::query("UPDATE b24_install SET access_token=$1,refresh_token=$2,updated_at=now() WHERE singleton=true").bind(&access).bind(refresh_token).execute(&a.db).await.map_err(db_err)?;
-        v=rest_raw(a,"im.notify",&access,p).await?;
-    }
+    let hook=a.webhook.as_ref().ok_or_else(remote)?;
+    let kind:String=sqlx::query_scalar("SELECT document_type FROM reviews WHERE id=$1").bind(id).fetch_one(&a.db).await.map_err(db_err)?;
+    let url=link(a,id)?;
+    let params=json!({"USER_ID":uid,"TYPE":"SYSTEM","MESSAGE":format!("СБИС: {} требует ручной проверки. [URL={}]Открыть документ[/URL]",label_kind(&kind),url),"TAG":format!("sbis-review-{}",id),"CLIENT_ID":"sbis-review"});
+    let endpoint=hook.join("im.notify.json").map_err(|_|remote())?;
+    let v=a.http.post(endpoint).json(&params).send().await.map_err(|_|remote())?.json::<Value>().await.map_err(|_|remote())?;
     let result=rest_result(v)?;if result.as_i64().unwrap_or(0)>0||result.as_str().and_then(|s|s.parse::<i64>().ok()).unwrap_or(0)>0{Ok(())}else{Err(remote())}
 }
 async fn worker_once(a:&App)->R<()> {
     sqlx::query("DELETE FROM sessions WHERE expires_at<now()").execute(&a.db).await.map_err(db_err)?;
-    if !a.notify_enabled || installed(a).await?.is_none(){return Ok(())}
+    if !a.notify_enabled || a.app_code.get().is_none(){return Ok(())}
     let jobs:Vec<(Uuid,i64)>=sqlx::query_as("SELECT id,assigned_user_id FROM reviews WHERE notify_state='PENDING' AND notify_next<=now() AND state='OPEN' ORDER BY created_at LIMIT 10").fetch_all(&a.db).await.map_err(db_err)?;
     for (id,uid) in jobs {
         let ok=notify(a,id,uid).await.is_ok();
@@ -261,14 +249,21 @@ async fn health(State(a):State<App>)->R<Json<Value>>{let _:i32=sqlx::query_scala
 async fn install_js()->Response{([(header::CONTENT_TYPE,"application/javascript; charset=utf-8")],"BX24.init(function(){ BX24.installFinish(); });").into_response()}
 #[tokio::main]
 async fn main()->anyhow::Result<()> {
-    let portal=env::var("B24_PORTAL")?;let base=env::var("PUBLIC_BASE_URL")?;let client_id=env::var("B24_CLIENT_ID")?;let client_secret=env::var("B24_CLIENT_SECRET")?;
+    let portal=env::var("B24_PORTAL")?;let base=env::var("PUBLIC_BASE_URL")?;
     anyhow::ensure!(portal=="relits.bitrix24.ru","unexpected portal");
     anyhow::ensure!(base=="https://idai.kenreskenres7772023777.netcraze.link/sbis-review/","unexpected base URL");
-    anyhow::ensure!(client_id.starts_with("local.")&&valid_id(&client_id)&&!client_secret.is_empty(),"invalid credentials/configuration");
+    let notify_enabled=env::var("NOTIFY_ENABLED").ok().as_deref()==Some("YES");
+    let raw=env::var("B24_WEBHOOK").unwrap_or_default();
+    let webhook=if raw.trim().is_empty(){None}else{Some(webhook_url(raw.trim(),&portal).ok_or_else(||anyhow::anyhow!("B24_WEBHOOK must be an HTTPS webhook base URL for the configured portal"))?)};
+    anyhow::ensure!(!notify_enabled||webhook.is_some(),"B24_WEBHOOK required when notifications enabled");
     let db=PgPoolOptions::new().max_connections(8).connect(&env::var("DATABASE_URL")?).await?;
     sqlx::raw_sql(include_str!("schema.sql")).execute(&db).await?;
     let _:Option<String>=sqlx::query_scalar("SELECT request_id FROM reviews LIMIT 1").fetch_optional(&db).await?; // refuse legacy v0.1 schema
-    let a=App{db,http:reqwest::Client::builder().redirect(reqwest::redirect::Policy::none()).timeout(Duration::from_secs(20)).build()?,portal,base,client_id,client_secret,notify_enabled:env::var("NOTIFY_ENABLED").ok().as_deref()==Some("YES"),oauth_lock:Arc::new(Mutex::new(()))};
+    let app_code=Arc::new(OnceLock::new());
+    if let Some(code)=sqlx::query_scalar::<_,String>("SELECT app_code FROM b24_app WHERE singleton=true").fetch_optional(&db).await?{
+        anyhow::ensure!(valid_app_code(&code),"stored app code invalid");let _=app_code.set(code);
+    }
+    let a=App{db,http:reqwest::Client::builder().redirect(reqwest::redirect::Policy::none()).timeout(Duration::from_secs(20)).build()?,portal,base,app_code,webhook,notify_enabled,install_lock:Arc::new(Mutex::new(()))};
     let aw=a.clone();tokio::spawn(async move{loop{if worker_once(&aw).await.is_err(){eprintln!("notification worker operation failed")}tokio::time::sleep(Duration::from_secs(30)).await;}});
     broker::start(a.clone())?;
     let router=Router::new().route("/",get(app_get).post(app_post)).route("/health",get(health)).route("/install.js",get(install_js))
@@ -277,6 +272,7 @@ async fn main()->anyhow::Result<()> {
     let listener=tokio::net::TcpListener::bind("127.0.0.1:8091").await?;println!("sbis-review-service listening on 127.0.0.1:8091");axum::serve(listener,router).await?;Ok(())
 }
 #[cfg(test)]mod tests{use super::*;
+    #[test]fn basic_webhook_url(){let p="relits.bitrix24.ru";let u=webhook_url("https://relits.bitrix24.ru/rest/516/fake_token",p).unwrap();assert_eq!(u.join("im.notify.json").unwrap().as_str(),"https://relits.bitrix24.ru/rest/516/fake_token/im.notify.json");for invalid in ["http://relits.bitrix24.ru/rest/516/fake_token/","https://evil.example/rest/516/fake_token/","https://relits.bitrix24.ru/rest/516/fake_token/im.notify","https://relits.bitrix24.ru/rest/516/fake_token/?a=b","https://x@relits.bitrix24.ru/rest/516/fake_token/"]{assert!(webhook_url(invalid,p).is_none());}assert!(valid_app_code("local.1234.5678"));assert!(!valid_app_code("local../x"));}
     #[test]fn basic_bank_checksum(){assert!(account_checksum("044525411","40702810606470000072",false));assert!(account_checksum("044525411","30101810145250000411",true));assert!(!account_checksum("044525411","40702810606470000073",false));}
     #[test]fn basic_contract(){let mut v=json!({"document_type":"contract","own_number":"D-1","own_date":"2026-12-14","our_name":"A","our_inn":"3000011270","counterparty_name":"B","counterparty_inn":"3015115916","amount_rub":null,"valid_to":null});assert!(validate_fields(&v).is_ok());v["document_type"]=json!("supplement");assert!(validate_fields(&v).is_err());v["base_number"]=json!("BASE");assert!(validate_fields(&v).is_ok());}
     #[test]fn basic_escape(){assert_eq!(esc("<\"'&>"),"&lt;&quot;&#39;&amp;&gt;");}

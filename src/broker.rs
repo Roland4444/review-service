@@ -28,7 +28,7 @@ async fn register(a:&App,r:ReviewRequest,body:&[u8])->Result<bool>{
  .bind(id).bind(&r.job_id).bind(&r.request_id).bind(r.source_revision as i64).bind(&r.document_type).bind(&hash).bind(r.assigned_user_id as i64).bind(&r.reason).bind(&r.filename).bind(&r.original_document).bind(&r.source_sha256).bind(fields).execute(&mut *tx).await?;
  let old:Option<(Uuid,String)>=sqlx::query_as("SELECT id,request_sha256 FROM reviews WHERE request_id=$1").bind(&r.request_id).fetch_optional(&mut *tx).await?;
  let Some((id,old_hash))=old else{return Ok(false)};if old_hash!=hash{return Ok(false)}
- let event=ReviewEvent{request_id:r.request_id.clone(),event_id:format!("{}--registered",r.request_id),kind:"REGISTERED".into(),review_id:id.to_string(),job_id:r.job_id,source_revision:r.source_revision,source_sha256:r.source_sha256,document_type:r.document_type,editor_user_id:0,corrected_fields_json:String::new(),comment:String::new(),url:link(a,id),decision:String::new()};
+ let event=ReviewEvent{request_id:r.request_id.clone(),event_id:format!("{}--registered",r.request_id),kind:"REGISTERED".into(),review_id:id.to_string(),job_id:r.job_id,source_revision:r.source_revision,source_sha256:r.source_sha256,document_type:r.document_type,editor_user_id:0,corrected_fields_json:String::new(),comment:String::new(),url:link(a,id).map_err(|_|anyhow::anyhow!("application not installed"))?,decision:String::new()};
  enqueue(&mut tx,&event).await?;tx.commit().await?;println!("[REVIEW] registered {}",id);Ok(true)
 }
 async fn receipt(a:&App,r:ReviewReceipt)->Result<bool>{
@@ -57,6 +57,8 @@ async fn run(a:&App,c:&Config)->Result<()>{
  for q in [&c.requests,&c.responses]{ch.queue_declare(q,QueueDeclareOptions{passive:true,..Default::default()},FieldTable::default()).await?;}
  pubch.confirm_select(ConfirmSelectOptions::default()).await?;println!("[REVIEW AMQP] ready {} / {}",c.requests,c.responses);
  loop{
+  // Wait for installation before consuming: no event with an invalid link.
+  if a.app_code.get().is_none(){tokio::time::sleep(Duration::from_secs(2)).await;continue;}
   if let Some(msg)=ch.basic_get(&c.requests,BasicGetOptions{no_ack:false}).await?{
     let d=&msg.delivery;
     if handle(a,c,d).await?{d.ack(BasicAckOptions::default()).await?;}else{eprintln!("[REVIEW] invalid/conflicting message sent to DLQ");d.nack(BasicNackOptions{requeue:false,..Default::default()}).await?;}

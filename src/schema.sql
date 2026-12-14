@@ -1,10 +1,7 @@
-CREATE TABLE IF NOT EXISTS b24_install (
+CREATE TABLE IF NOT EXISTS b24_app (
   singleton boolean PRIMARY KEY DEFAULT true CHECK (singleton),
-  member_id text NOT NULL,
-  application_token text NOT NULL,
-  access_token text NOT NULL,
-  refresh_token text NOT NULL,
-  updated_at timestamptz NOT NULL DEFAULT now()
+  app_code text NOT NULL,
+  created_at timestamptz NOT NULL DEFAULT now()
 );
 CREATE TABLE IF NOT EXISTS reviews (
   id uuid PRIMARY KEY,
