@@ -8,6 +8,7 @@ use axum::{
 };
 mod broker;
 mod wire;
+mod live;
 use chrono::NaiveDate;
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
@@ -49,6 +50,8 @@ struct App {
     db: PgPool, http: reqwest::Client, portal: String, base: String,
     app_code: Arc<OnceLock<String>>, webhook: Option<reqwest::Url>, notify_enabled: bool,
     install_lock: Arc<Mutex<()>>, review_users: Arc<BTreeSet<i64>>,
+    live_changes: tokio::sync::broadcast::Sender<Uuid>,
+    live_slots: Arc<tokio::sync::Semaphore>,
 }
 #[derive(Debug)]
 struct ErrApi(StatusCode, &'static str);
@@ -99,7 +102,7 @@ async fn headers(State(a):State<App>, req:axum::extract::Request,next:Next)->Res
     h.insert(header::CACHE_CONTROL,HeaderValue::from_static("no-store"));
     h.insert("referrer-policy",HeaderValue::from_static("no-referrer"));
     h.insert("x-content-type-options",HeaderValue::from_static("nosniff"));
-    let csp=format!("default-src 'none'; script-src 'self' https://api.bitrix24.com; style-src 'unsafe-inline'; connect-src 'self'; frame-ancestors https://{}; form-action 'self'; base-uri 'none'",a.portal);
+    let csp=format!("default-src 'none'; script-src 'self' https://api.bitrix24.com; style-src 'unsafe-inline'; connect-src 'self' {}; frame-ancestors https://{}; form-action 'self'; base-uri 'none'",a.base.trim_end_matches("/sbis-review/").replacen("https://","wss://",1),a.portal);
     if let Ok(v)=HeaderValue::from_str(&csp){h.insert("content-security-policy",v);}
     res
 }
@@ -190,15 +193,40 @@ async fn cabinet_page(a:&App,q:&HashMap<String,String>,h:&HeaderMap)->R<Html<Str
         review_trace("REVIEW_OPEN",&r.request_id,0);
         return Ok(edit_page(a,&r,session));
     }
-    let rows:Vec<ListRow>=sqlx::query_as("SELECT id,job_id,reason,state,filename,title_suffix FROM reviews ORDER BY (state IN ('OPEN','RECLASSIFY_PENDING')) DESC,created_at DESC LIMIT 200").fetch_all(&a.db).await.map_err(db_err)?;
-    let mut html=format!("<h1>СБИС — ручная проверка</h1><h2>Общая очередь проверки</h2><p>Пользователь №{}. Последние 200 заданий.</p>",uid);
-    if a.app_code.get().is_none(){html.push_str("<p class=\"note\">Вход выполнен. Регистрация ссылок для уведомлений ещё не подтверждена. Обновите список через несколько секунд; при ошибке обратитесь к администратору.</p>");}
-    if rows.is_empty(){html.push_str("<p>Нет документов для проверки.</p>")}
-    for r in rows {html.push_str(&format!("<section><b>{}</b> · {}<p>{}</p><small>{}</small><p><a href=\"{}cabinet?review_id={}\">Открыть документ</a></p></section>",esc(&format!("{} {}",r.filename,r.title_suffix)),esc(if r.state=="DUPLICATE" {"Договор уже создан"} else {r.state.as_str()}),esc(&r.reason),esc(&r.job_id),esc(&a.base),r.id));}
+    let rows=load_list(a).await?;
+    let revision=live::list_revision(&rows);
+    let mut html=format!("<h1>СБИС — ручная проверка</h1><p>Пользователь №{}. До 200 последних документов в каждой группе.</p>",uid);
+    if a.app_code.get().is_none(){html.push_str("<p class=\"note\">Вход выполнен. Регистрация ссылок для уведомлений ещё не подтверждена. При ошибке обратитесь к администратору.</p>");}
+    let active_count=rows.iter().filter(|r|matches!(r.state.as_str(),"OPEN"|"RECLASSIFY_PENDING")).count();
+    html.push_str(&format!(r##"<nav style="margin:12px 0"><a class="btn" href="#active">К проверке ({})</a> <a class="btn" href="#history">История ({})</a></nav>"##,active_count,rows.len()-active_count));
+    for (heading,active,anchor) in [("Требуют проверки",true,"active"),("Переданные и завершённые",false,"history")] {
+        let group:Vec<_>=rows.iter().filter(|r|matches!(r.state.as_str(),"OPEN"|"RECLASSIFY_PENDING")==active).collect();
+        html.push_str(&format!("<h2 id=\"{}\">{} ({})</h2>",anchor,heading,group.len()));
+        if group.is_empty(){html.push_str("<p>Нет документов.</p>");}
+        for r in group {
+            let state=match r.state.as_str() {
+                "OPEN"=>"Ожидает проверки","RECLASSIFY_PENDING"=>"Распознавание",
+                "DUPLICATE"=>"Договор уже создан","SUBMITTED"=>"Передано на проверку",
+                "ACKNOWLEDGED"=>"Получено Lisp",_=>r.state.as_str()
+            };
+            html.push_str(&format!("<section><b>{}</b> · {}<p>{}</p><small>{}</small><p><a href=\"{}cabinet?review_id={}\">Открыть документ</a>",esc(&format!("{} {}",r.filename,r.title_suffix)),esc(state),esc(&r.reason),esc(&r.job_id),esc(&a.base),r.id));
+            if r.state=="DUPLICATE" {
+                if let Some(item)=r.resolved_item_id {
+                    html.push_str(&format!(" · <a target=\"_blank\" rel=\"noopener\" href=\"https://{}/crm/type/1140/details/{}/\">Карточка договора №{}</a>",esc(&a.portal),item,item));
+                }
+            }
+            html.push_str("</p></section>");
+        }
+    }
+    html.insert_str(0,&live::markup(a,None,&revision,false));
     Ok(page("Общая очередь проверки",&html))
 }
 #[derive(sqlx::FromRow)]
-struct ListRow {id:Uuid,job_id:String,reason:String,state:String,filename:String,title_suffix:String}
+struct ListRow {id:Uuid,job_id:String,reason:String,state:String,filename:String,title_suffix:String,version:i64,resolved_item_id:Option<i64>}
+async fn load_list(a:&App)->R<Vec<ListRow>>{
+    sqlx::query_as("WITH active AS (SELECT id,job_id,reason,state,filename,title_suffix,version,resolved_item_id,created_at FROM reviews WHERE state IN ('OPEN','RECLASSIFY_PENDING') ORDER BY created_at DESC,id DESC LIMIT 200), completed AS (SELECT id,job_id,reason,state,filename,title_suffix,version,resolved_item_id,created_at FROM reviews WHERE state NOT IN ('OPEN','RECLASSIFY_PENDING') ORDER BY created_at DESC,id DESC LIMIT 200) SELECT id,job_id,reason,state,filename,title_suffix,version,resolved_item_id FROM (SELECT * FROM active UNION ALL SELECT * FROM completed) AS grouped ORDER BY (state IN ('OPEN','RECLASSIFY_PENDING')) DESC,created_at DESC,id DESC")
+    .fetch_all(&a.db).await.map_err(db_err)
+}
 #[derive(sqlx::FromRow)]
 struct Review {id:Uuid,job_id:String,request_id:String,source_revision:i64,document_type:String,effective_type:String,reclass_error:Option<String>,resolved_item_id:Option<i64>,original_sha256:String,reason:String,filename:String,title_suffix:String,initial_fields:Value,corrected_fields:Option<Value>,state:String,version:i64}
 async fn load_owned(a:&App,id:Uuid,uid:i64)->R<Review>{require_reviewer(a,uid)?;sqlx::query_as("SELECT id,job_id,request_id,source_revision,document_type,COALESCE(selected_type,document_type) AS effective_type,reclass_error,resolved_item_id,original_sha256,reason,filename,title_suffix,initial_fields,corrected_fields,state,version FROM reviews WHERE id=$1").bind(id).fetch_optional(&a.db).await.map_err(db_err)?.ok_or_else(missing)}
@@ -211,6 +239,7 @@ fn page(title:&str,body:&str)->Html<String>{Html(format!(r#"<!doctype html><html
 fn edit_page(a:&App,r:&Review,s:&str)->Html<String>{
     let mut b=format!(r#"<h1>{}</h1><small>{}</small><p>Статус: <b>{}</b> · Тип: {}</p><p class="note">Первоначальная причина проверки: {}</p><form method="post" target="_blank" action="{}document/{}"><input type="hidden" name="session" value="{}"><button name="mode" value="preview">Открыть оригинал</button> <button name="mode" value="download">Скачать оригинал</button></form>"#,esc(&format!("{} {}",r.filename,r.title_suffix)),esc(&r.job_id),esc(&r.state),esc(label_kind(&r.effective_type)),esc(&r.reason),esc(&a.base),r.id,esc(s));
     b.insert_str(0,&format!(r#"<nav style="margin-bottom:16px"><a class="btn" href="{}cabinet">← К списку документов</a></nav>"#,esc(&a.base)));
+    b.push_str(&live::markup(a,Some(r.id),&live::document_revision(r.version,&r.state),r.state=="OPEN"));
     if r.state=="DUPLICATE" {
         if let Some(item)=r.resolved_item_id {
             b.push_str(&format!(r#"<section><h2>Договор уже создан</h2><p>Этот экземпляр исключён из ручной проверки. Повторная карточка не создавалась.</p><a class="btn" target="_blank" rel="noopener" href="https://{}/crm/type/1140/details/{}/">Открыть договор №{}</a></section>"#,esc(&a.portal),item,item));
@@ -218,10 +247,10 @@ fn edit_page(a:&App,r:&Review,s:&str)->Html<String>{
         return page("Договор уже создан",&b)
     }
     if r.state=="RECLASSIFY_PENDING"{
-        b.push_str(&format!(r#"<section>Запрошено распознавание выбранного типа. Дождитесь ответа Lisp. <a href="{}cabinet?review_id={}">Обновить форму</a></section>"#,esc(&a.base),r.id));
+        b.push_str(r#"<section role="status"><h2>Распознаём документ…</h2><p>Форма обновится автоматически после получения результата.</p></section>"#);
         return page("Повторное распознавание",&b)
     }
-    if r.state!="OPEN" {b.push_str(&format!("<section>Исправления уже переданы на проверку.<pre>{}</pre></section>",esc(&r.corrected_fields.as_ref().unwrap_or(&r.initial_fields).to_string())));return page(label_kind(&r.effective_type),&b)}
+    if r.state!="OPEN" {b.push_str(&format!("<section>Исправления сохранены и переданы на проверку. Этот статус не подтверждает создание карточки CRM.<pre>{}</pre></section>",esc(&r.corrected_fields.as_ref().unwrap_or(&r.initial_fields).to_string())));return page(label_kind(&r.effective_type),&b)}
     if let Some(err)=&r.reclass_error {
         b.push_str(&format!("<p class=\"note\">{}. Проверьте оригинал и заполните недостающие поля либо повторите распознавание.</p>",esc(err)));
     }
@@ -259,6 +288,7 @@ async fn reclassify(State(a):State<App>,Path(id):Path<Uuid>,Form(f):Form<HashMap
     let e=wire::ReviewEvent{request_id:r.request_id.clone(),event_id,kind:(if reject{"DECISION"}else{"RECLASSIFY"}).into(),review_id:id.to_string(),job_id:r.job_id,source_revision:r.source_revision as u64,source_sha256:r.original_sha256,document_type:r.document_type,editor_user_id:uid as u64,corrected_fields_json:fields.to_string(),comment:format!("Классификация: {}",label_kind(target)),url:link(&a,id)?,decision:(if reject{"NOT_DOCUMENT"}else{"RECLASSIFY"}).into()};
     broker::enqueue(&mut tx,&e).await.map_err(db_err)?;tx.commit().await.map_err(db_err)?;
     review_trace("REVIEW_CLASSIFY_COMMIT",&e.event_id,started.elapsed().as_millis());
+    live::changed(&a,id);
     Ok(axum::response::Redirect::to(&format!("{}cabinet?review_id={}",a.base,id)))
 }
 fn digits(s:&str,n:usize)->bool{s.len()==n && s.bytes().all(|c|c.is_ascii_digit())}
@@ -300,7 +330,7 @@ fn validate_fields(v:&Value)->R<()> {
     let raw=strv(v,"amount_rub");if !raw.is_empty(){let raw=raw.replace(',',".");let mut it=raw.split('.');let whole=it.next().unwrap_or("");let frac=it.next().unwrap_or("");if whole.is_empty()||whole.len()>15||!whole.bytes().all(|b|b.is_ascii_digit())||(raw.contains('.')&&frac.is_empty())||frac.len()>2||!frac.bytes().all(|b|b.is_ascii_digit())||it.next().is_some()||strv(v,"currency")!="RUB"{return Err(bad("contract_amount_invalid"))}}
     Ok(())
 }
-async fn submit(State(a):State<App>,Path(id):Path<Uuid>,Form(f):Form<HashMap<String,String>>)->R<Html<String>>{
+async fn submit(State(a):State<App>,Path(id):Path<Uuid>,Form(f):Form<HashMap<String,String>>)->R<axum::response::Redirect>{
     let started=std::time::Instant::now();let uid=session_user(&a,required(&f,"session")?).await?;let r=load_owned(&a,id,uid).await?;
     let version=required(&f,"version")?.parse::<i64>().map_err(|_|bad("version_invalid"))?;
     if r.state!="OPEN"||r.version!=version{return Err(conflict())}
@@ -320,7 +350,8 @@ async fn submit(State(a):State<App>,Path(id):Path<Uuid>,Form(f):Form<HashMap<Str
         .bind(&corrected).bind(comment).bind(uid).bind(id).bind(version).execute(&mut *tx).await.map_err(db_err)?.rows_affected();if n!=1{return Err(conflict())}
     let event=wire::ReviewEvent{request_id:r.request_id.clone(),event_id:format!("{}--decision",r.request_id),kind:"DECISION".into(),review_id:id.to_string(),job_id:r.job_id.clone(),source_revision:r.source_revision as u64,source_sha256:r.original_sha256.clone(),document_type:r.document_type.clone(),editor_user_id:uid as u64,corrected_fields_json:corrected.to_string(),comment:comment.into(),url:link(&a,id)?,decision:decision.into()};
     broker::enqueue(&mut tx,&event).await.map_err(db_err)?;tx.commit().await.map_err(db_err)?;review_trace("REVIEW_DECISION_COMMIT",&event.request_id,started.elapsed().as_millis());
-    Ok(page("Сохранено",&format!("<h1>Исправления сохранены</h1><p>Документ передан на повторную проверку. CRM не изменялась.</p><a href=\"{}\">Вернуться к списку</a>",esc(&format!("{}cabinet",a.base)))))
+    live::changed(&a,id);
+    Ok(axum::response::Redirect::to(&format!("{}cabinet?review_id={}",a.base,id)))
 }
 fn document_disposition(filename:&str,inline:bool)->String{
     // Never allow header injection, path traversal or invalid header bytes.
@@ -393,10 +424,11 @@ async fn main()->anyhow::Result<()> {
     if let Some(code)=sqlx::query_scalar::<_,String>("SELECT app_code FROM b24_app WHERE singleton=true").fetch_optional(&db).await?{
         anyhow::ensure!(valid_app_code(&code),"stored app code invalid");let _=app_code.set(code);
     }
-    let a=App{db,http:reqwest::Client::builder().redirect(reqwest::redirect::Policy::none()).timeout(Duration::from_secs(20)).build()?,portal,base,app_code,webhook,notify_enabled,review_users,install_lock:Arc::new(Mutex::new(()))};
+    let (live_changes,_)=tokio::sync::broadcast::channel(256);
+    let a=App{live_changes,live_slots:Arc::new(tokio::sync::Semaphore::new(128)),db,http:reqwest::Client::builder().redirect(reqwest::redirect::Policy::none()).timeout(Duration::from_secs(20)).build()?,portal,base,app_code,webhook,notify_enabled,review_users,install_lock:Arc::new(Mutex::new(()))};
     let aw=a.clone();tokio::spawn(async move{loop{if worker_once(&aw).await.is_err(){eprintln!("notification worker operation failed")}tokio::time::sleep(Duration::from_secs(30)).await;}});
     broker::start(a.clone())?;
-    let router=Router::new().route("/",get(app_get).post(app_post)).route("/health",get(health)).route("/install.js",get(install_js)).route("/assets/review-index.js",get(index_js)).route("/auth/bitrix",post(auth_post)).route("/cabinet",get(cabinet))
+    let router=Router::new().route("/",get(app_get).post(app_post)).route("/health",get(health)).route("/install.js",get(install_js)).route("/assets/review-index.js",get(index_js)).route("/assets/review-live.js",get(live::script)).route("/live",get(live::upgrade)).route("/live/session",get(live::session_status)).route("/auth/bitrix",post(auth_post)).route("/cabinet",get(cabinet))
         .route("/submit/{id}",post(submit)).route("/reclassify/{id}",post(reclassify)).route("/document/{id}",post(document)).layer(DefaultBodyLimit::max(1024*1024))
         .layer(middleware::from_fn_with_state(a.clone(),headers)).with_state(a);
     let listener=tokio::net::TcpListener::bind("127.0.0.1:8091").await?;println!("sbis-review-service listening on 127.0.0.1:8091");axum::serve(listener,router).await?;Ok(())

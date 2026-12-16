@@ -31,7 +31,7 @@ async fn register(a:&App,r:ReviewRequest,body:&[u8])->Result<bool>{
  let old:Option<(Uuid,String)>=sqlx::query_as("SELECT id,request_sha256 FROM reviews WHERE request_id=$1").bind(&r.request_id).fetch_optional(&mut *tx).await?;
  let Some((id,old_hash))=old else{return Ok(false)};if old_hash!=hash{return Ok(false)}
  let event=ReviewEvent{request_id:r.request_id.clone(),event_id:format!("{}--registered",r.request_id),kind:"REGISTERED".into(),review_id:id.to_string(),job_id:r.job_id,source_revision:r.source_revision,source_sha256:r.source_sha256,document_type:r.document_type,editor_user_id:0,corrected_fields_json:String::new(),comment:String::new(),url:link(a,id).map_err(|_|anyhow::anyhow!("application not installed"))?,decision:String::new()};
- enqueue(&mut tx,&event).await?;tx.commit().await?;review_trace("REVIEW_REGISTER_COMMIT",&event.request_id,started.elapsed().as_millis());Ok(true)
+ enqueue(&mut tx,&event).await?;tx.commit().await?;review_trace("REVIEW_REGISTER_COMMIT",&event.request_id,started.elapsed().as_millis());live::changed(a,id);Ok(true)
 }
 async fn receipt(a:&App,r:ReviewReceipt)->Result<bool>{
  let started=std::time::Instant::now();let Ok(id)=Uuid::parse_str(&r.review_id) else{return Ok(false)};
@@ -39,7 +39,7 @@ async fn receipt(a:&App,r:ReviewReceipt)->Result<bool>{
  let found=sqlx::query("UPDATE review_outbox o SET received_at=COALESCE(o.received_at,now()) FROM reviews r WHERE o.request_id=r.request_id AND o.event_id=$1 AND r.request_id=$2 AND r.id=$3 AND r.original_sha256=$4").bind(&r.event_id).bind(&r.request_id).bind(id).bind(&r.source_sha256).execute(&mut *tx).await?.rows_affected();
  if found!=1{return Ok(false)}
  if r.event_id==format!("{}--decision",r.request_id){sqlx::query("UPDATE reviews SET state='ACKNOWLEDGED',acknowledged_at=COALESCE(acknowledged_at,now()) WHERE id=$1 AND state='SUBMITTED'").bind(id).execute(&mut *tx).await?;}
- tx.commit().await?;review_trace("REVIEW_RECEIPT_COMMIT",&r.event_id,started.elapsed().as_millis());Ok(true)
+ tx.commit().await?;review_trace("REVIEW_RECEIPT_COMMIT",&r.event_id,started.elapsed().as_millis());live::changed(a,id);Ok(true)
 }
 // Idempotent update of exactly the versioned reclassification action.
 async fn reclass_result(a:&App,r:ReviewReclassifyResult,body:&[u8])->Result<bool>{
@@ -66,7 +66,7 @@ async fn reclass_result(a:&App,r:ReviewReclassifyResult,body:&[u8])->Result<bool
  if n!=1{return Ok(false)}
  sqlx::query("INSERT INTO review_reclass_results(event_id,request_id,payload_sha256) VALUES($1,$2,$3)").bind(&r.event_id).bind(&r.request_id).bind(hash).execute(&mut *tx).await?;
  sqlx::query("UPDATE review_outbox SET received_at=COALESCE(received_at,now()) WHERE event_id=$1").bind(&r.event_id).execute(&mut *tx).await?;
- tx.commit().await?;review_trace("REVIEW_RECLASS_RESULT_COMMIT",&r.event_id,started.elapsed().as_millis());Ok(true)
+ tx.commit().await?;review_trace("REVIEW_RECLASS_RESULT_COMMIT",&r.event_id,started.elapsed().as_millis());live::changed(a,id);Ok(true)
 }
 async fn handle(a:&App,c:&Config,d:&lapin::message::Delivery)->Result<bool>{
  let started=std::time::Instant::now();

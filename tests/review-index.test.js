@@ -6,8 +6,8 @@ async function test(o={}) {
   const calls=[],status={},help={}; let install, timer, ready=!o.first, pending;
   const token={domain:'relits.bitrix24.ru',access_token:'test-token-not-real'};
   const BX24={install(f){install=f}, init(f){if(o.noInit)return; pending=f; if(!ready)install(); else f()}, installFinish(){calls.push('finish');if(!ready){ready=true;pending()}}, getAuth(){return o.noAuth||o.refresh?false:token}, refreshAuth(f){calls.push('refresh');f(o.noAuth?false:token)}, callMethod(){throw Error('must not call browser REST')},placement:{info(){return {options:o.review?{review_id:o.review}:{}}}}};
-  const window={self:{},top:{},location:{replace(x){calls.push(['redirect',x])}}};if(o.top)window.top=window.self;
-  const ctx={BX24,window,document:{getElementById:id=>id==='status'?status:help},setTimeout:f=>{timer=f;return 1},clearTimeout:()=>{timer=null},fetch:(u,r)=>{calls.push(['fetch',u,JSON.parse(r.body)]);return Promise.resolve({ok:!o.http,status:o.http||200,json:()=>Promise.resolve({ok:!o.denied})})}};
+  const window={self:{},top:{},location:{search:o.direct?'?review_id='+o.direct:'',replace(x){calls.push(['redirect',x])}}};if(o.top)window.top=window.self;
+  const ctx={BX24,window,URLSearchParams,document:{getElementById:id=>id==='status'?status:help},setTimeout:f=>{timer=f;return 1},clearTimeout:()=>{timer=null},fetch:(u,r)=>{calls.push(['fetch',u,JSON.parse(r.body)]);return Promise.resolve({ok:!o.http,status:o.http||200,json:()=>Promise.resolve({ok:!o.denied})})}};
   vm.runInNewContext(source,ctx);if(o.noInit)timer();await new Promise(r=>setImmediate(r));return {calls,status};
 }
 (async()=>{
@@ -20,5 +20,7 @@ async function test(o={}) {
  r=await test({denied:true});assert.match(r.status.textContent,/не подтвердил/);
  r=await test({top:true});assert.equal(r.calls.length,0);
  r=await test({noInit:true});assert.match(r.status.textContent,/Тайм-аут/);
- console.log('PASS 9/9 mocked SDK scenarios');
+ r=await test({review:'old-placement',direct:'87ca94d5-8f90-41f4-a57f-da886de65bc4'});assert.equal(r.calls.at(-1)[1],'/sbis-review/cabinet?review_id=87ca94d5-8f90-41f4-a57f-da886de65bc4');
+ r=await test({review:'old-placement',direct:'invalid'});assert.equal(r.calls.at(-1)[1],'/sbis-review/cabinet?review_id=old-placement');
+ console.log('PASS 11/11 mocked SDK scenarios');
 })().catch(e=>{console.error(e);process.exit(1)});

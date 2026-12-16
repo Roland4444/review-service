@@ -32,11 +32,17 @@
       if (stopped) return;
       if (!data.ok) throw new Error('Сервер не подтвердил вход');
       var target = '/sbis-review/cabinet';
-      try {
-        var info = BX24.placement.info(), options = info && info.options;
-        if (typeof options === 'string') options = JSON.parse(options);
-        if (options && options.review_id) target += '?review_id=' + encodeURIComponent(options.review_id);
-      } catch (_) {}
+      var direct;
+      try { direct = new URLSearchParams(window.location.search || '').get('review_id'); } catch (_) {}
+      if (direct && /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/i.test(direct)) {
+        target += '?review_id=' + encodeURIComponent(direct);
+      } else {
+        try {
+          var info = BX24.placement.info(), options = info && info.options;
+          if (typeof options === 'string') options = JSON.parse(options);
+          if (options && options.review_id) target += '?review_id=' + encodeURIComponent(options.review_id);
+        } catch (_) {}
+      }
       stopped = true;
       clearTimeout(timer);
       window.location.replace(target);
