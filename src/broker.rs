@@ -80,6 +80,7 @@ async fn handle(a:&App,c:&Config,d:&lapin::message::Delivery)->Result<bool>{
  match d.properties.kind().as_ref().map(|x|x.as_str()){
  Some("ReviewRequest")=>match ReviewRequest::decode(d.data.as_slice()){Ok(r) if r.request_id==id=>register(a,r,&d.data).await,_=>Ok(false)},
  Some("ReviewReceipt")=>match ReviewReceipt::decode(d.data.as_slice()){Ok(r) if r.request_id==id=>receipt(a,r).await,_=>Ok(false)},
+ Some("ReviewFinalResult")=>match ReviewFinalResult::decode(d.data.as_slice()){Ok(r) if r.request_id==id=>final_result::commit(a,r,&d.data).await,_=>Ok(false)},
  Some("ReviewReclassifyResult")=>match ReviewReclassifyResult::decode(d.data.as_slice()){Ok(r) if r.request_id==id=>reclass_result(a,r,&d.data).await,_=>Ok(false)},_=>Ok(false)}
 }
 async fn send(ch:&Channel,q:&str,event:&ReviewEvent,body:&[u8])->Result<()>{

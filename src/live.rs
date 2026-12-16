@@ -332,8 +332,9 @@ mod tests {
     #[test]
     fn revision_includes_state_and_version() {
         assert_ne!(document_revision(2,"SUBMITTED"),document_revision(2,"ACKNOWLEDGED"));
+        assert_ne!(document_revision(2,"ACKNOWLEDGED"),document_revision(3,"CREATED"));
         assert_ne!(document_revision(1,"OPEN"),document_revision(3,"OPEN"));
-        let mut row=ListRow{id:Uuid::nil(),job_id:"job".into(),reason:"reason".into(),state:"OPEN".into(),filename:"a.pdf".into(),title_suffix:"".into(),version:1,resolved_item_id:None};
+        let mut row=ListRow{id:Uuid::nil(),job_id:"job".into(),reason:"reason".into(),state:"OPEN".into(),filename:"a.pdf".into(),title_suffix:"".into(),version:1,resolved_item_id:None,resolved_entity_type_id:None,final_error:None};
         let first=list_revision(std::slice::from_ref(&row));
         assert_eq!(first,list_revision(std::slice::from_ref(&row)));
         row.version=2;

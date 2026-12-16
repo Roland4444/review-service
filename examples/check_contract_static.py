@@ -38,3 +38,14 @@ assert "length(btrim(title_suffix)) BETWEEN 1 AND 100" in broker
 assert 'state=$10,resolved_item_id=$11' in broker
 assert 'r.state=="DUPLICATE"' in main and '/crm/type/1140/details/' in main
 print("PASS: existing contract result, positive ID guard, test-only scope, terminal state and existing-card link (static only)")
+
+final=(r/'src/final_result.rs').read_text()
+assert 'ReviewFinalResult::decode' in broker and 'final_result::commit' in broker
+assert 'FOR UPDATE' in final and 'old==hash' in final and 'valid_outcome(&r,&event)' in final
+assert final.index('tx.commit().await?') < final.index('live::changed(a,id)')
+assert sql.count('ADD CONSTRAINT reviews_state_check')==1
+assert all("'"+state+"'" in sql for state in ['CREATED','EXISTING','NOT_DOCUMENT','VALIDATION_FAILED','REJECTED','RECONCILE','DRY_RUN'])
+assert 'resolved_entity_type_id' in sql and 'final_payload_sha256' in sql
+assert 'version=version+1' in final and 'finalized_at=now()' in final
+assert 'r.corrected_fields.as_ref().unwrap_or(&r.initial_fields).to_string()' not in main
+print("PASS: terminal-result route, identity/duplicate guards, commit-before-push, restart-safe migration and UI (static only)")

@@ -86,3 +86,27 @@ pub struct ReviewReclassifyResult {
     #[prost(uint64, tag="9")]
     pub existing_contract_item_id: u64,
 }
+
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct ReviewFinalResult {
+    #[prost(string, tag="1")]
+    pub request_id: String,
+    #[prost(string, tag="2")]
+    pub decision_event_id: String,
+    #[prost(string, tag="3")]
+    pub review_id: String,
+    #[prost(string, tag="4")]
+    pub source_sha256: String,
+    #[prost(uint64, tag="5")]
+    pub source_revision: u64,
+    #[prost(string, tag="6")]
+    pub document_type: String,
+    #[prost(string, tag="7")]
+    pub status: String,
+    #[prost(uint64, tag="8")]
+    pub entity_type_id: u64,
+    #[prost(uint64, tag="9")]
+    pub item_id: u64,
+    #[prost(string, tag="10")]
+    pub error: String,
+}

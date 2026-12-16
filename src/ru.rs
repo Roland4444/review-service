@@ -9,6 +9,13 @@ pub fn state(code: &str) -> &'static str {
         "DUPLICATE" => "Договор уже создан",
         "SUBMITTED" => "Передано на проверку",
         "ACKNOWLEDGED" => "Решение получено обработчиком",
+        "CREATED" => "Карточка создана",
+        "EXISTING" => "Карточка уже существует",
+        "NOT_DOCUMENT" => "Проверено — карточка не требуется",
+        "VALIDATION_FAILED" => "Ошибка проверки реквизитов",
+        "REJECTED" => "Ошибка создания карточки",
+        "RECONCILE" => "Требуется сверка результата",
+        "DRY_RUN" => "Тест без создания карточки",
         _ => "Неизвестный статус",
     }
 }
@@ -20,6 +27,8 @@ pub fn reason(raw: &str) -> &str {
     // Prefixes also cover diagnostic suffixes such as the offending field,
     // a source identifier, or a previous CRM item ID.
     let translations = [
+        ("contract source, party, type, date or suffix mismatch", "Тип документа, стороны, дата или принадлежность к оригиналу не прошли итоговую проверку."),
+        ("interrupted create", "Предыдущая операция создания прервана. Требуется сверка с CRM."),
         ("invoice bank details unverified:", "Не удалось однозначно подтвердить расчётный счёт поставщика и БИК банка. Требуется ручная проверка."),
         ("invoice bank details incomplete:", "Не заполнены или не распознаны расчётный счёт поставщика и БИК банка."),
         ("excel bank details not source-verified", "Банковские реквизиты не подтверждены исходным файлом Excel."),

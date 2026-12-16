@@ -10,6 +10,7 @@ mod broker;
 mod wire;
 mod live;
 mod ru;
+mod final_result;
 use chrono::NaiveDate;
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
@@ -230,19 +231,25 @@ async fn cabinet_page(a:&App,q:&HashMap<String,String>,h:&HeaderMap)->R<Html<Str
     let revision=live::list_revision(&rows);
     let mut html=format!("<h1>СБИС — ручная проверка</h1><p>Пользователь №{}. До 200 последних документов в каждой группе.</p>",uid);
     if a.app_code.get().is_none(){html.push_str("<p class=\"note\">Вход выполнен. Регистрация ссылок для уведомлений ещё не подтверждена. При ошибке обратитесь к администратору.</p>");}
-    let active_count=rows.iter().filter(|r|matches!(r.state.as_str(),"OPEN"|"RECLASSIFY_PENDING")).count();
+    let active_count=rows.iter().filter(|r|needs_attention(&r.state)).count();
     html.push_str(&format!(r##"<nav style="margin:12px 0"><a class="btn" href="#active">К проверке ({})</a> <a class="btn" href="#history">История ({})</a></nav>"##,active_count,rows.len()-active_count));
-    for (heading,active,anchor) in [("Требуют проверки",true,"active"),("Переданные и завершённые",false,"history")] {
-        let group:Vec<_>=rows.iter().filter(|r|matches!(r.state.as_str(),"OPEN"|"RECLASSIFY_PENDING")==active).collect();
+    for (heading,active,anchor) in [("Требуют проверки или внимания",true,"active"),("Переданные и завершённые",false,"history")] {
+        let group:Vec<_>=rows.iter().filter(|r|needs_attention(&r.state)==active).collect();
         html.push_str(&format!("<h2 id=\"{}\">{} ({})</h2>",anchor,heading,group.len()));
         if group.is_empty(){html.push_str("<p>Нет документов.</p>");}
         for r in group {
             let state=ru::state(&r.state);
-            html.push_str(&format!("<section><b>{}</b> · {}<p>{}</p><small>{}</small><p><a href=\"{}cabinet?review_id={}\">Открыть документ</a>",esc(&format!("{} {}",r.filename,r.title_suffix)),esc(state),esc(ru::reason(&r.reason)),esc(&r.job_id),esc(&a.base),r.id));
-            if r.state=="DUPLICATE" {
-                if let Some(item)=r.resolved_item_id {
-                    html.push_str(&format!(" · <a target=\"_blank\" rel=\"noopener\" href=\"https://{}/crm/type/1140/details/{}/\">Карточка договора №{}</a>",esc(&a.portal),item,item));
-                }
+            html.push_str(&format!("<section><b>{}</b> · {}",esc(&format!("{} {}",r.filename,r.title_suffix)),esc(state)));
+            if matches!(r.state.as_str(),"OPEN"|"RECLASSIFY_PENDING") {
+                html.push_str(&format!("<p>{}</p>",esc(ru::reason(&r.reason))));
+            } else if let Some(err)=&r.final_error {
+                html.push_str(&format!("<p>{}</p>",esc(final_reason(&r.state,err))));
+            } else if needs_attention(&r.state) {
+                html.push_str(&format!("<p>{}</p>",esc(outcome_message(&r.state))));
+            }
+            html.push_str(&format!("<p><small>{}</small></p><p><a href=\"{}cabinet?review_id={}\">Открыть документ</a>",esc(&r.job_id),esc(&a.base),r.id));
+            if let Some(link)=crm_item_link(a,&r.state,r.resolved_entity_type_id,r.resolved_item_id) {
+                html.push_str(" · "); html.push_str(&link);
             }
             html.push_str("</p></section>");
         }
@@ -250,15 +257,46 @@ async fn cabinet_page(a:&App,q:&HashMap<String,String>,h:&HeaderMap)->R<Html<Str
     html.insert_str(0,&live::markup(a,None,&revision,false,session));
     Ok(page("Общая очередь проверки",&html))
 }
+fn needs_attention(state:&str)->bool {
+    matches!(state,"OPEN"|"RECLASSIFY_PENDING"|"VALIDATION_FAILED"|"REJECTED"|"RECONCILE"|"DRY_RUN")
+}
+fn crm_item_link(a:&App,state:&str,entity:Option<i64>,item:Option<i64>)->Option<String>{
+    if !matches!(state,"DUPLICATE"|"CREATED"|"EXISTING"){return None}
+    let entity=entity.or_else(||(state=="DUPLICATE").then_some(1140))?;
+    let item=item.filter(|v|*v>0)?;
+    let kind=match entity{1134=>"счёта",1140=>"договора",_=>return None};
+    Some(format!(r#"<a target="_blank" rel="noopener" href="https://{}/crm/type/{}/details/{}/">Карточка {} №{}</a>"#,esc(&a.portal),entity,item,kind,item))
+}
+fn outcome_message(state:&str)->&'static str {
+    match state {
+        "SUBMITTED"=>"Решение сохранено. Ожидается получение обработчиком.",
+        "ACKNOWLEDGED"=>"Решение получено. Ожидается итог проверки и обработки. Страница обновится автоматически.",
+        "CREATED"=>"Битрикс24 подтвердил создание карточки.",
+        "EXISTING"=>"Найдена существующая карточка. Повторная карточка не создана.",
+        "NOT_DOCUMENT"=>"Проверка завершена. Создание карточки счёта или договора не требуется.",
+        "VALIDATION_FAILED"=>"Данные не прошли итоговую валидацию. Требуется исправление и повторное согласованное задание; карточка этим решением не создана.",
+        "REJECTED"=>"Сервис создания отклонил запрос. Требуется проверка причины администратором.",
+        "RECONCILE"=>"Результат создания не подтверждён. Необходимо сверить карточки и журнал обработки. Автоматический повтор заблокирован.",
+        "DRY_RUN"=>"Сервис работал без записи в CRM. Карточка не создана.",
+        _=>"Ожидается результат обработки.",
+    }
+}
+fn final_reason<'a>(state:&str,raw:&'a str)->&'a str {
+    let localized=ru::reason(raw);
+    if localized==ru::UNKNOWN_REASON {
+        if state=="RECONCILE" {"Не удалось подтвердить результат записи. Проверьте журнал Lisp и Битрикс24."}
+        else {"Не удалось завершить обработку. Подробная причина сохранена в журнале Lisp."}
+    }else{localized}
+}
 #[derive(sqlx::FromRow)]
-struct ListRow {id:Uuid,job_id:String,reason:String,state:String,filename:String,title_suffix:String,version:i64,resolved_item_id:Option<i64>}
+struct ListRow {id:Uuid,job_id:String,reason:String,state:String,filename:String,title_suffix:String,version:i64,resolved_item_id:Option<i64>,resolved_entity_type_id:Option<i64>,final_error:Option<String>}
 async fn load_list(a:&App)->R<Vec<ListRow>>{
-    sqlx::query_as("WITH active AS (SELECT id,job_id,reason,state,filename,title_suffix,version,resolved_item_id,created_at FROM reviews WHERE state IN ('OPEN','RECLASSIFY_PENDING') ORDER BY created_at DESC,id DESC LIMIT 200), completed AS (SELECT id,job_id,reason,state,filename,title_suffix,version,resolved_item_id,created_at FROM reviews WHERE state NOT IN ('OPEN','RECLASSIFY_PENDING') ORDER BY created_at DESC,id DESC LIMIT 200) SELECT id,job_id,reason,state,filename,title_suffix,version,resolved_item_id FROM (SELECT * FROM active UNION ALL SELECT * FROM completed) AS grouped ORDER BY (state IN ('OPEN','RECLASSIFY_PENDING')) DESC,created_at DESC,id DESC")
+    sqlx::query_as("WITH active AS (SELECT id,job_id,reason,state,filename,title_suffix,version,resolved_item_id,resolved_entity_type_id,final_error,created_at FROM reviews WHERE state IN ('OPEN','RECLASSIFY_PENDING','VALIDATION_FAILED','REJECTED','RECONCILE','DRY_RUN') ORDER BY created_at DESC,id DESC LIMIT 200), completed AS (SELECT id,job_id,reason,state,filename,title_suffix,version,resolved_item_id,resolved_entity_type_id,final_error,created_at FROM reviews WHERE state NOT IN ('OPEN','RECLASSIFY_PENDING','VALIDATION_FAILED','REJECTED','RECONCILE','DRY_RUN') ORDER BY created_at DESC,id DESC LIMIT 200) SELECT id,job_id,reason,state,filename,title_suffix,version,resolved_item_id,resolved_entity_type_id,final_error FROM (SELECT * FROM active UNION ALL SELECT * FROM completed) AS grouped ORDER BY (state IN ('OPEN','RECLASSIFY_PENDING','VALIDATION_FAILED','REJECTED','RECONCILE','DRY_RUN')) DESC,created_at DESC,id DESC")
     .fetch_all(&a.db).await.map_err(db_err)
 }
 #[derive(sqlx::FromRow)]
-struct Review {id:Uuid,job_id:String,request_id:String,source_revision:i64,document_type:String,effective_type:String,reclass_error:Option<String>,resolved_item_id:Option<i64>,original_sha256:String,reason:String,filename:String,title_suffix:String,initial_fields:Value,corrected_fields:Option<Value>,state:String,version:i64}
-async fn load_owned(a:&App,id:Uuid,uid:i64)->R<Review>{require_reviewer(a,uid)?;sqlx::query_as("SELECT id,job_id,request_id,source_revision,document_type,COALESCE(selected_type,document_type) AS effective_type,reclass_error,resolved_item_id,original_sha256,reason,filename,title_suffix,initial_fields,corrected_fields,state,version FROM reviews WHERE id=$1").bind(id).fetch_optional(&a.db).await.map_err(db_err)?.ok_or_else(missing)}
+struct Review {id:Uuid,job_id:String,request_id:String,source_revision:i64,document_type:String,effective_type:String,reclass_error:Option<String>,resolved_item_id:Option<i64>,resolved_entity_type_id:Option<i64>,final_error:Option<String>,original_sha256:String,reason:String,filename:String,title_suffix:String,initial_fields:Value,corrected_fields:Option<Value>,state:String,version:i64}
+async fn load_owned(a:&App,id:Uuid,uid:i64)->R<Review>{require_reviewer(a,uid)?;sqlx::query_as("SELECT id,job_id,request_id,source_revision,document_type,COALESCE(selected_type,document_type) AS effective_type,reclass_error,resolved_item_id,resolved_entity_type_id,final_error,original_sha256,reason,filename,title_suffix,initial_fields,corrected_fields,state,version FROM reviews WHERE id=$1").bind(id).fetch_optional(&a.db).await.map_err(db_err)?.ok_or_else(missing)}
 async fn make_session(a:&App,uid:i64)->R<String>{
     let t=format!("{}{}",Uuid::new_v4().simple(),Uuid::new_v4().simple());
     sqlx::query("INSERT INTO sessions(token_hash,user_id,expires_at) VALUES($1,$2,now()+interval '15 minutes')").bind(digest(t.as_bytes())).bind(uid).execute(&a.db).await.map_err(db_err)?;Ok(t)
@@ -283,7 +321,23 @@ fn edit_page(a:&App,r:&Review,s:&str)->Html<String>{
         b.push_str(r#"<section role="status"><h2>Распознаём документ…</h2><p>Форма обновится автоматически после получения результата.</p></section>"#);
         return page("Повторное распознавание",&b)
     }
-    if r.state!="OPEN" {b.push_str(&format!("<section>Исправления сохранены и переданы на проверку. Этот статус не подтверждает создание карточки CRM.<pre>{}</pre></section>",esc(&r.corrected_fields.as_ref().unwrap_or(&r.initial_fields).to_string())));return page(label_kind(&r.effective_type),&b)}
+    if r.state!="OPEN" {
+        b.push_str(&format!("<section role=\"status\"><h2>{}</h2><p>{}</p>",esc(ru::state(&r.state)),esc(outcome_message(&r.state))));
+        if let Some(link)=crm_item_link(a,&r.state,r.resolved_entity_type_id,r.resolved_item_id) {b.push_str(&link);}
+        if let Some(err)=&r.final_error {b.push_str(&format!("<p class=\"note\">{}</p>",esc(final_reason(&r.state,err))));}
+        if crm_kind(&r.effective_type) {
+            if let Some(fields)=&r.corrected_fields {
+                b.push_str("<details><summary>Подтверждённые реквизиты</summary><dl>");
+                for (key,label) in field_list(&r.effective_type) {
+                    let value=scalar(&fields[*key]);
+                    if !value.is_empty(){b.push_str(&format!("<dt>{}</dt><dd>{}</dd>",esc(label),esc(&value)));}
+                }
+                b.push_str("</dl></details>");
+            }
+        }
+        b.push_str("</section>");
+        return page(label_kind(&r.effective_type),&b)
+    }
     if let Some(err)=&r.reclass_error {
         b.push_str(&format!("<p class=\"note\">{} Проверьте оригинал и заполните недостающие поля либо повторите распознавание.</p>",esc(ru::reason(err))));
         if ru::reason(err)==ru::UNKNOWN_REASON {
@@ -441,7 +495,7 @@ async fn worker_once(a:&App)->R<()> {
         else{sqlx::query("UPDATE review_notifications SET attempts=attempts+1,state=CASE WHEN attempts+1>=10 THEN 'FAILED' ELSE 'PENDING' END,next_at=now()+interval '5 minutes' WHERE review_id=$1 AND user_id=$2").bind(id).bind(uid).execute(&a.db).await.map_err(db_err)?;}
     }Ok(())
 }
-async fn health(State(a):State<App>)->R<Json<Value>>{let _:i32=sqlx::query_scalar("SELECT 1").fetch_one(&a.db).await.map_err(db_err)?;Ok(Json(json!({"status":"ok","service":"sbis-review-service"})))}
+async fn health(State(a):State<App>)->R<Json<Value>>{let _:i32=sqlx::query_scalar("SELECT 1").fetch_one(&a.db).await.map_err(db_err)?;Ok(Json(json!({"status":"ok","service":"sbis-review-service","version":env!("CARGO_PKG_VERSION")})))}
 async fn install_js()->Response{([(header::CONTENT_TYPE,"application/javascript; charset=utf-8")],"BX24.init(function(){ BX24.installFinish(); });").into_response()}
 #[tokio::main]
 async fn main()->anyhow::Result<()> {

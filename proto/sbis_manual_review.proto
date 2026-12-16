@@ -48,3 +48,17 @@ message ReviewReclassifyResult {
  uint64 source_revision = 8;
  uint64 existing_contract_item_id = 9; // Confirmed exact-source journal entry, test SP 1140. Zero means no existing card.
 }
+
+// Durable terminal outcome of an existing DECISION; never initiates a CRM write.
+message ReviewFinalResult {
+ string request_id = 1;
+ string decision_event_id = 2;
+ string review_id = 3;
+ string source_sha256 = 4;
+ uint64 source_revision = 5;
+ string document_type = 6; // type selected in the decision
+ string status = 7; // CREATED, EXISTING, NOT_DOCUMENT, VALIDATION_FAILED, REJECTED, RECONCILE, DRY_RUN
+ uint64 entity_type_id = 8; // test SP 1134 or 1140, only for confirmed item
+ uint64 item_id = 9;
+ string error = 10;
+}

@@ -54,6 +54,15 @@ async function ready(opts){let t=setup(opts);await flush();return t;}
   s.sendMessage({type:'snapshot',revision:'3:OPEN'});
   assert.deepEqual(t.calls,['reload']);assert.equal(s.closed,true);
 
+  // Every final state received via WebSocket refreshes the current document.
+  for (const finalState of ['CREATED','EXISTING','NOT_DOCUMENT','VALIDATION_FAILED','REJECTED','RECONCILE','DRY_RUN']) {
+    t=await ready({revision:'2:ACKNOWLEDGED'});s=t.sockets[0];s.open();
+    s.sendMessage({type:'snapshot',revision:'2:ACKNOWLEDGED'});
+    assert.equal(t.calls.length,0);
+    s.sendMessage({type:'snapshot',revision:'3:'+finalState});
+    assert.deepEqual(t.calls,['reload']);assert.equal(s.closed,true);
+  }
+
   // Reconnect obtains fresh ticket; never reuses redeemed ticket.
   t=await ready();s=t.sockets[0];s.disconnect();assert.match(t.status.textContent,/Upgrade не прошёл/);
   t.timer(500);await flush();
