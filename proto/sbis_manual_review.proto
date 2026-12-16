@@ -46,4 +46,5 @@ message ReviewReclassifyResult {
  string recognized_fields_json = 6;
  string error = 7;
  uint64 source_revision = 8;
+ uint64 existing_contract_item_id = 9; // Confirmed exact-source journal entry, test SP 1140. Zero means no existing card.
 }

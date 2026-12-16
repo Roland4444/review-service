@@ -194,14 +194,14 @@ async fn cabinet_page(a:&App,q:&HashMap<String,String>,h:&HeaderMap)->R<Html<Str
     let mut html=format!("<h1>СБИС — ручная проверка</h1><h2>Общая очередь проверки</h2><p>Пользователь №{}. Последние 200 заданий.</p>",uid);
     if a.app_code.get().is_none(){html.push_str("<p class=\"note\">Вход выполнен. Регистрация ссылок для уведомлений ещё не подтверждена. Обновите список через несколько секунд; при ошибке обратитесь к администратору.</p>");}
     if rows.is_empty(){html.push_str("<p>Нет документов для проверки.</p>")}
-    for r in rows {html.push_str(&format!("<section><b>{}</b> · {}<p>{}</p><small>{}</small><p><a href=\"{}cabinet?review_id={}\">Открыть документ</a></p></section>",esc(&format!("{} {}",r.filename,r.title_suffix)),esc(&r.state),esc(&r.reason),esc(&r.job_id),esc(&a.base),r.id));}
+    for r in rows {html.push_str(&format!("<section><b>{}</b> · {}<p>{}</p><small>{}</small><p><a href=\"{}cabinet?review_id={}\">Открыть документ</a></p></section>",esc(&format!("{} {}",r.filename,r.title_suffix)),esc(if r.state=="DUPLICATE" {"Договор уже создан"} else {r.state.as_str()}),esc(&r.reason),esc(&r.job_id),esc(&a.base),r.id));}
     Ok(page("Общая очередь проверки",&html))
 }
 #[derive(sqlx::FromRow)]
 struct ListRow {id:Uuid,job_id:String,reason:String,state:String,filename:String,title_suffix:String}
 #[derive(sqlx::FromRow)]
-struct Review {id:Uuid,job_id:String,request_id:String,source_revision:i64,document_type:String,effective_type:String,reclass_error:Option<String>,original_sha256:String,reason:String,filename:String,title_suffix:String,initial_fields:Value,corrected_fields:Option<Value>,state:String,version:i64}
-async fn load_owned(a:&App,id:Uuid,uid:i64)->R<Review>{require_reviewer(a,uid)?;sqlx::query_as("SELECT id,job_id,request_id,source_revision,document_type,COALESCE(selected_type,document_type) AS effective_type,reclass_error,original_sha256,reason,filename,title_suffix,initial_fields,corrected_fields,state,version FROM reviews WHERE id=$1").bind(id).fetch_optional(&a.db).await.map_err(db_err)?.ok_or_else(missing)}
+struct Review {id:Uuid,job_id:String,request_id:String,source_revision:i64,document_type:String,effective_type:String,reclass_error:Option<String>,resolved_item_id:Option<i64>,original_sha256:String,reason:String,filename:String,title_suffix:String,initial_fields:Value,corrected_fields:Option<Value>,state:String,version:i64}
+async fn load_owned(a:&App,id:Uuid,uid:i64)->R<Review>{require_reviewer(a,uid)?;sqlx::query_as("SELECT id,job_id,request_id,source_revision,document_type,COALESCE(selected_type,document_type) AS effective_type,reclass_error,resolved_item_id,original_sha256,reason,filename,title_suffix,initial_fields,corrected_fields,state,version FROM reviews WHERE id=$1").bind(id).fetch_optional(&a.db).await.map_err(db_err)?.ok_or_else(missing)}
 async fn make_session(a:&App,uid:i64)->R<String>{
     let t=format!("{}{}",Uuid::new_v4().simple(),Uuid::new_v4().simple());
     sqlx::query("INSERT INTO sessions(token_hash,user_id,expires_at) VALUES($1,$2,now()+interval '15 minutes')").bind(digest(t.as_bytes())).bind(uid).execute(&a.db).await.map_err(db_err)?;Ok(t)
@@ -210,6 +210,13 @@ async fn session_user(a:&App,t:&str)->R<i64>{if t.len()!=64{return Err(denied())
 fn page(title:&str,body:&str)->Html<String>{Html(format!(r#"<!doctype html><html lang="ru"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>{}</title><style>body{{margin:20px auto;padding:0 20px;max-width:1100px;background:#f3f6fa;font:15px system-ui;color:#17283b}}h1{{font-size:24px}}section,form.card{{background:white;border:1px solid #d7dfe9;border-radius:12px;padding:18px;margin:12px 0}}.fields{{display:grid;grid-template-columns:repeat(auto-fit,minmax(280px,1fr));gap:14px}}label{{display:block;font-size:13px;font-weight:600}}input,textarea,select{{display:block;width:100%;box-sizing:border-box;padding:9px;margin-top:5px;border:1px solid #bbc6d4;border-radius:6px;font:inherit}}button,a.btn{{display:inline-block;background:#1765a6;color:white;border:0;border-radius:7px;padding:10px 16px;font:inherit;cursor:pointer;text-decoration:none}}small{{overflow-wrap:anywhere;color:#556}}.note{{border-left:4px solid #d39130;background:#fff8e9;padding:12px}}a{{color:#1765a6}}pre{{white-space:pre-wrap;overflow-wrap:anywhere}}</style></head><body>{}</body></html>"#,esc(title),body))}
 fn edit_page(a:&App,r:&Review,s:&str)->Html<String>{
     let mut b=format!(r#"<h1>{}</h1><small>{}</small><p>Статус: <b>{}</b> · Тип: {}</p><p class="note">Первоначальная причина проверки: {}</p><form method="post" target="_blank" action="{}document/{}"><input type="hidden" name="session" value="{}"><button name="mode" value="preview">Открыть оригинал</button> <button name="mode" value="download">Скачать оригинал</button></form>"#,esc(&format!("{} {}",r.filename,r.title_suffix)),esc(&r.job_id),esc(&r.state),esc(label_kind(&r.effective_type)),esc(&r.reason),esc(&a.base),r.id,esc(s));
+    b.insert_str(0,&format!(r#"<nav style="margin-bottom:16px"><a class="btn" href="{}cabinet">← К списку документов</a></nav>"#,esc(&a.base)));
+    if r.state=="DUPLICATE" {
+        if let Some(item)=r.resolved_item_id {
+            b.push_str(&format!(r#"<section><h2>Договор уже создан</h2><p>Этот экземпляр исключён из ручной проверки. Повторная карточка не создавалась.</p><a class="btn" target="_blank" rel="noopener" href="https://{}/crm/type/1140/details/{}/">Открыть договор №{}</a></section>"#,esc(&a.portal),item,item));
+        }else{b.push_str("<section>Повторный документ. Проверьте журнал.</section>");}
+        return page("Договор уже создан",&b)
+    }
     if r.state=="RECLASSIFY_PENDING"{
         b.push_str(&format!(r#"<section>Запрошено распознавание выбранного типа. Дождитесь ответа Lisp. <a href="{}cabinet?review_id={}">Обновить форму</a></section>"#,esc(&a.base),r.id));
         return page("Повторное распознавание",&b)

@@ -47,6 +47,10 @@ async fn reclass_result(a:&App,r:ReviewReclassifyResult,body:&[u8])->Result<bool
  let Ok(id)=Uuid::parse_str(&r.review_id) else{return Ok(false)};
  if !valid_id(&r.request_id)||!valid_id(&r.event_id)||!crm_kind(&r.target_type)||r.recognized_fields_json.len()>128*1024||r.error.chars().count()>1000{return Ok(false)}
  let fields:Value=match serde_json::from_str::<Value>(&r.recognized_fields_json){Ok(v) if v.is_object()&&strv(&v,"document_type")==r.target_type.as_str()=>v,_=>return Ok(false)};
+ let resolved_item=if r.existing_contract_item_id==0 {None} else {
+   if !is_contract(&r.target_type)||r.existing_contract_item_id>i64::MAX as u64{return Ok(false)}
+   Some(r.existing_contract_item_id as i64)
+ };
  let hash=digest(body);
  let mut tx=a.db.begin().await?;
  let old:Option<String>=sqlx::query_scalar("SELECT payload_sha256 FROM review_reclass_results WHERE event_id=$1").bind(&r.event_id).fetch_optional(&mut *tx).await?;
@@ -57,8 +61,8 @@ async fn reclass_result(a:&App,r:ReviewReclassifyResult,body:&[u8])->Result<bool
  let expected:Value=serde_json::from_str(&e.corrected_fields_json)?;
  if e.kind!="RECLASSIFY"||e.event_id!=r.event_id||e.request_id!=r.request_id||e.review_id!=r.review_id||e.source_sha256!=r.source_sha256||e.source_revision!=r.source_revision||strv(&expected,"document_type")!=r.target_type.as_str(){return Ok(false)}
  let Some(version)=expected["version"].as_i64() else{return Ok(false)};
- let n=sqlx::query("UPDATE reviews SET initial_fields=$1,reclass_error=NULLIF($2,''),state='OPEN',version=version+1 WHERE id=$3 AND request_id=$4 AND original_sha256=$5 AND source_revision=$6 AND reclass_event_id=$7 AND selected_type=$8 AND version=$9 AND state='RECLASSIFY_PENDING'")
- .bind(fields).bind(&r.error).bind(id).bind(&r.request_id).bind(&r.source_sha256).bind(r.source_revision as i64).bind(&r.event_id).bind(&r.target_type).bind(version).execute(&mut *tx).await?.rows_affected();
+ let n=sqlx::query("UPDATE reviews SET initial_fields=$1,reclass_error=NULLIF($2,''),state=$10,resolved_item_id=$11,version=version+1 WHERE id=$3 AND request_id=$4 AND original_sha256=$5 AND source_revision=$6 AND reclass_event_id=$7 AND selected_type=$8 AND version=$9 AND state='RECLASSIFY_PENDING' AND ($11::bigint IS NULL OR title_suffix='[THREE-DAY-TEST]')")
+ .bind(fields).bind(&r.error).bind(id).bind(&r.request_id).bind(&r.source_sha256).bind(r.source_revision as i64).bind(&r.event_id).bind(&r.target_type).bind(version).bind(if resolved_item.is_some(){"DUPLICATE"}else{"OPEN"}).bind(resolved_item).execute(&mut *tx).await?.rows_affected();
  if n!=1{return Ok(false)}
  sqlx::query("INSERT INTO review_reclass_results(event_id,request_id,payload_sha256) VALUES($1,$2,$3)").bind(&r.event_id).bind(&r.request_id).bind(hash).execute(&mut *tx).await?;
  sqlx::query("UPDATE review_outbox SET received_at=COALESCE(received_at,now()) WHERE event_id=$1").bind(&r.event_id).execute(&mut *tx).await?;

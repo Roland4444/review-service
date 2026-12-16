@@ -83,4 +83,6 @@ pub struct ReviewReclassifyResult {
     pub error: String,
     #[prost(uint64, tag="8")]
     pub source_revision: u64,
+    #[prost(uint64, tag="9")]
+    pub existing_contract_item_id: u64,
 }

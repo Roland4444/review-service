@@ -64,10 +64,13 @@ ALTER TABLE reviews ADD COLUMN IF NOT EXISTS selected_type text;
 ALTER TABLE reviews ADD COLUMN IF NOT EXISTS reclass_event_id text;
 ALTER TABLE reviews ADD COLUMN IF NOT EXISTS reclass_error text;
 ALTER TABLE reviews DROP CONSTRAINT IF EXISTS reviews_state_check;
-ALTER TABLE reviews ADD CONSTRAINT reviews_state_check CHECK (state IN ('OPEN','SUBMITTED','ACKNOWLEDGED','RECLASSIFY_PENDING'));
+ALTER TABLE reviews ADD CONSTRAINT reviews_state_check CHECK (state IN ('OPEN','SUBMITTED','ACKNOWLEDGED','RECLASSIFY_PENDING','DUPLICATE'));
 CREATE TABLE IF NOT EXISTS review_reclass_results (
   event_id text PRIMARY KEY REFERENCES review_outbox(event_id),
   request_id text NOT NULL REFERENCES reviews(request_id),
   payload_sha256 text NOT NULL,
   applied_at timestamptz NOT NULL DEFAULT now()
 );
+
+-- 0.3.2: no new CRM card for a confirmed exact-source existing contract.
+ALTER TABLE reviews ADD COLUMN IF NOT EXISTS resolved_item_id bigint CHECK (resolved_item_id > 0);
