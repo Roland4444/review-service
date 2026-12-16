@@ -61,7 +61,11 @@ async fn reclass_result(a:&App,r:ReviewReclassifyResult,body:&[u8])->Result<bool
  let expected:Value=serde_json::from_str(&e.corrected_fields_json)?;
  if e.kind!="RECLASSIFY"||e.event_id!=r.event_id||e.request_id!=r.request_id||e.review_id!=r.review_id||e.source_sha256!=r.source_sha256||e.source_revision!=r.source_revision||strv(&expected,"document_type")!=r.target_type.as_str(){return Ok(false)}
  let Some(version)=expected["version"].as_i64() else{return Ok(false)};
- let n=sqlx::query("UPDATE reviews SET initial_fields=$1,reclass_error=NULLIF($2,''),state=$10,resolved_item_id=$11,version=version+1 WHERE id=$3 AND request_id=$4 AND original_sha256=$5 AND source_revision=$6 AND reclass_event_id=$7 AND selected_type=$8 AND version=$9 AND state='RECLASSIFY_PENDING' AND ($11::bigint IS NULL OR title_suffix='[THREE-DAY-TEST]')")
+ // The consumer is scoped to the test queue set. Title suffix is opaque
+ // user-supplied metadata, not an authorization policy. Synthetic unmarked
+ // smoke requests cannot resolve to a CRM duplicate. All identity/version
+ // guards and the positive contract item ID check above remain in force.
+ let n=sqlx::query("UPDATE reviews SET initial_fields=$1,reclass_error=NULLIF($2,''),state=$10,resolved_item_id=$11,version=version+1 WHERE id=$3 AND request_id=$4 AND original_sha256=$5 AND source_revision=$6 AND reclass_event_id=$7 AND selected_type=$8 AND version=$9 AND state='RECLASSIFY_PENDING' AND ($11::bigint IS NULL OR length(btrim(title_suffix)) BETWEEN 1 AND 100)")
  .bind(fields).bind(&r.error).bind(id).bind(&r.request_id).bind(&r.source_sha256).bind(r.source_revision as i64).bind(&r.event_id).bind(&r.target_type).bind(version).bind(if resolved_item.is_some(){"DUPLICATE"}else{"OPEN"}).bind(resolved_item).execute(&mut *tx).await?.rows_affected();
  if n!=1{return Ok(false)}
  sqlx::query("INSERT INTO review_reclass_results(event_id,request_id,payload_sha256) VALUES($1,$2,$3)").bind(&r.event_id).bind(&r.request_id).bind(hash).execute(&mut *tx).await?;
@@ -113,5 +117,11 @@ async fn run(a:&App,c:&Config)->Result<()>{
 }
 pub fn start(a:App)->Result<()>{let c=Config::load()?;tokio::spawn(async move{loop{if run(&a,&c).await.is_err(){eprintln!("[REVIEW AMQP] disconnected or operation failed; retry in 5s")}tokio::time::sleep(Duration::from_secs(5)).await;}});Ok(())}
 #[cfg(test)]mod tests{use super::*;
- #[test]fn basic_wire_request(){let b=b"%PDF-test".to_vec();let mut r=ReviewRequest{request_id:"job-1--review-1".into(),job_id:"job-1".into(),document_type:"contract".into(),assigned_user_id:0,filename:"test.pdf".into(),source_sha256:digest(&b),original_document:b,recognized_fields_json:"{}".into(),reason:"test".into(),source_revision:1,title_suffix:"[THREE-DAY-TEST]".into()};assert!(valid_request(&r));let bytes=r.encode_to_vec();assert_eq!(ReviewRequest::decode(bytes.as_slice()).unwrap(),r);r.source_sha256="bad".into();assert!(!valid_request(&r));}
+ #[test]fn basic_wire_request(){let b=b"%PDF-test".to_vec();let mut r=ReviewRequest{request_id:"job-1--review-1".into(),job_id:"job-1".into(),document_type:"contract".into(),assigned_user_id:0,filename:"test.pdf".into(),source_sha256:digest(&b),original_document:b,recognized_fields_json:"{}".into(),reason:"test".into(),source_revision:1,title_suffix:"[THREE-DAY-TEST]".into()};assert!(valid_request(&r));let bytes=r.encode_to_vec();assert_eq!(ReviewRequest::decode(bytes.as_slice()).unwrap(),r);for marker in ["[LIGHT-FOOT]","Произвольный суффикс","test 05.10"] {
+     r.title_suffix=marker.into();assert!(valid_request(&r));
+ }
+ r.title_suffix="bad\nsuffix".into();assert!(!valid_request(&r));
+ r.title_suffix="x".repeat(101);assert!(!valid_request(&r));
+ r.title_suffix="[LIGHT-FOOT]".into();
+ r.source_sha256="bad".into();assert!(!valid_request(&r));}
 }
