@@ -4,7 +4,7 @@
   if (!status) return;
   var revision = status.dataset.revision;
   var editable = status.dataset.editable === 'true';
-  var socket, reconnectTimer, watchdog, failures = 0;
+  var socket, pending, reconnectTimer, watchdog, failures = 0;
   var dirty = false, stopped = false, navigating = false, stale = false, expired = false;
 
   function note(text) { status.textContent = text; }
@@ -12,21 +12,22 @@
     stopped = true;
     clearTimeout(reconnectTimer);
     clearTimeout(watchdog);
-    if (socket) socket.close();
+    if (pending) { pending.abort(); pending = null; }
+    var old = socket; socket = null;
+    if (old) old.close();
   }
   function navigate(url) {
     if (navigating) return;
     navigating = true;
     stop();
     if (url) window.location.replace(url);
-    else window.location.reload(); // GET only; never resubmit a form
+    else window.location.reload();
   }
   function showAction(message, url, label) {
     note(message + ' ');
     var link = document.createElement('a');
     link.href = url;
     link.textContent = label;
-    // Explicit navigation only when the user has unsaved changes.
     link.addEventListener('click', function (e) {
       if (!window.confirm('Несохранённые изменения будут потеряны. Продолжить?')) e.preventDefault();
     });
@@ -45,67 +46,112 @@
   function changed() {
     stale = true;
     if (editable && dirty) {
+      stop();
       showAction('Документ изменён другим сотрудником. Ваши данные сохранены в форме; скопируйте их перед переходом.', window.location.href, 'Открыть актуальную версию');
       return;
     }
     note('Получен результат. Обновляем документ…');
     navigate();
   }
-  function alive() {
-    clearTimeout(watchdog);
-    // Browser receives JSON heartbeat, not just protocol ping.
-    watchdog = setTimeout(function () { if (!stopped && socket) socket.close(); }, 45000);
-  }
-  function retry() {
+  function retry(message) {
     if (stopped) return;
     clearTimeout(watchdog);
-    if (!stale && !expired) note('Связь прервана. Переподключаемся автоматически…');
-    // Upgrade errors have no HTTP status in WebSocket API. Check authorization
-    // only on disconnect; reconnect uses authoritative SQL snapshot.
-    fetch(status.dataset.sessionUrl, {credentials: 'same-origin', cache: 'no-store'})
-      .then(function (r) { if (!stopped && r.status === 403) sessionExpired(); })
-      .catch(function () {});
+    clearTimeout(reconnectTimer);
+    note(message + ' Повторное подключение…');
     var delay = Math.min(10000, 500 * Math.pow(2, Math.min(failures++, 5)));
     reconnectTimer = setTimeout(connect, delay);
   }
-  function connect() {
-    if (stopped) return;
-    var current;
+  function socketTimeout(current, ms, message) {
+    clearTimeout(watchdog);
+    watchdog = setTimeout(function () {
+      if (stopped || socket !== current) return;
+      socket = null; current.close();
+      retry(message);
+    }, ms);
+  }
+  function validUrl(value) {
+    var u = new URL(value, window.location.href);
+    if (u.origin !== window.location.origin || u.protocol !== 'https:') throw Error('origin');
+    return u;
+  }
+  async function connect() {
+    if (stopped || pending || socket) return;
+    var request = new AbortController();
+    pending = request;
+    var timeout = setTimeout(function () {
+      if (pending !== request) return;
+      pending = null; request.abort();
+      retry('Сервер не выдал билет WebSocket за 10 секунд.');
+    }, 10000);
     try {
-      var u = new URL(status.dataset.url, window.location.href);
-      if (u.origin !== window.location.origin || u.protocol !== 'https:') throw Error('origin');
-      u.protocol = 'wss:';
-      current = new WebSocket(u.href);
+      // The authenticated HTTPS POST carries the normal iframe cookie.
+      // The returned single-use ticket travels only in the WS subprotocol
+      // header; the WS upgrade itself does not rely on third-party cookies.
+      var wsUrl = validUrl(status.dataset.url);
+      var ticketUrl = validUrl(status.dataset.ticketUrl);
+      var response = await fetch(ticketUrl.href, {
+        method: 'POST', credentials: 'same-origin', cache: 'no-store',
+        redirect: 'error', headers: {'X-SBIS-Review-Live': '1', 'Accept': 'application/json'},
+        signal: request.signal
+      });
+      if (stopped || pending !== request) return;
+      if (response.status === 403) { sessionExpired(); return; }
+      if (!response.ok) throw Error('HTTP ' + response.status);
+      var data = await response.json();
+      if (stopped || pending !== request) return;
+      if (!data || !/^[a-f0-9]{64}$/.test(data.ticket || '')) throw Error('неверный ответ сервера');
+      clearTimeout(timeout);
+      wsUrl.protocol = 'wss:';
+      var current = new WebSocket(wsUrl.href, ['sbis-review.v1', 'ticket.' + data.ticket]);
       socket = current;
-    } catch (_) {
-      note('Не удалось подключить защищённый канал обновлений.');
-      retry();
-      return;
+      pending = null;
+      var opened = false;
+      note('Билет получен. Подключаем WebSocket…');
+      socketTimeout(current, 10000, 'Сервер не подтвердил WebSocket Upgrade.');
+      current.onopen = function () {
+        if (stopped || current !== socket) return;
+        opened = true;
+        if (current.protocol !== 'sbis-review.v1') {
+          socket = null; current.close();
+          retry('WebSocket не согласовал протокол.');
+          return;
+        }
+        note('WebSocket подключён. Получаем состояние…');
+        socketTimeout(current, 45000, 'Нет сообщений от WebSocket.');
+      };
+      current.onmessage = function (e) {
+        if (stopped || current !== socket || !opened) return;
+        var m;
+        try { m = JSON.parse(e.data); } catch (_) { return; }
+        if (!m || typeof m !== 'object') return;
+        if (m.type === 'session_expired') { sessionExpired(); return; }
+        if (m.type === 'heartbeat') {
+          failures = 0;
+          socketTimeout(current, 45000, 'Нет сообщений от WebSocket.');
+          return;
+        }
+        if (m.type !== 'snapshot' || typeof m.revision !== 'string') return;
+        failures = 0;
+        socketTimeout(current, 45000, 'Нет сообщений от WebSocket.');
+        note('Канал обновлений подключён.');
+        if (m.revision !== revision) changed();
+      };
+      current.onerror = function () { /* close is the single reconnect path */ };
+      current.onclose = function (e) {
+        if (stopped || current !== socket) return;
+        socket = null;
+        if (e.code === 4001) { sessionExpired(); return; }
+        retry((opened ? 'WebSocket закрыт' : 'Билет получен, но WebSocket Upgrade не прошёл') + ' (код ' + e.code + ').');
+      };
+    } catch (e) {
+      if (!stopped && pending === request) {
+        pending = null;
+        retry('Ошибка подключения WebSocket: ' + e.message + '.');
+      }
+    } finally {
+      clearTimeout(timeout);
+      if (pending === request) pending = null;
     }
-    alive();
-    current.onopen = function () {
-      if (stopped || current !== socket) return;
-      alive();
-      if (!stale) note('Канал обновлений подключён.');
-    };
-    current.onmessage = function (e) {
-      if (stopped || current !== socket) return;
-      var m;
-      try { m = JSON.parse(e.data); } catch (_) { return; }
-      if (!m || typeof m !== 'object') return;
-      if (m.type === 'session_expired') { sessionExpired(); return; }
-      if (m.type === 'heartbeat') { failures = 0; alive(); return; }
-      if (m.type !== 'snapshot' || typeof m.revision !== 'string') return;
-      failures = 0;
-      alive();
-      if (m.revision !== revision) changed();
-    };
-    current.onerror = function () { /* close is the single reconnect path */ };
-    current.onclose = function (e) {
-      if (stopped || current !== socket) return;
-      if (e.code === 4001) { sessionExpired(); return; }
-      retry();
-    };
   }
   if (editable) {
     ['input','change'].forEach(function (name) {
@@ -113,15 +159,13 @@
         if (e.target.closest && e.target.closest('form.card')) dirty = true;
       });
     });
-    // Never refresh during a user-initiated POST/redirect.
     document.addEventListener('submit', function (e) {
       if (e.target.matches('form.card')) stop();
     });
   }
   window.addEventListener('pagehide', stop);
   window.addEventListener('pageshow', function (e) {
-    // BFCache restored pages have a closed socket and possibly stale HTML.
-    if (e.persisted && !navigating && !expired) { stopped = false; connect(); }
+    if (e.persisted && !navigating && !expired && !stale) { stopped = false; connect(); }
   });
   connect();
 })();

@@ -1,6 +1,6 @@
 [package]
 name = "sbis-review-service"
-version = "0.3.5"
+version = "0.3.6"
 edition = "2021"
 
 [dependencies]

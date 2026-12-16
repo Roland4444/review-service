@@ -53,6 +53,7 @@ struct App {
     install_lock: Arc<Mutex<()>>, review_users: Arc<BTreeSet<i64>>,
     live_changes: tokio::sync::broadcast::Sender<Uuid>,
     live_slots: Arc<tokio::sync::Semaphore>,
+    live_tickets: Arc<Mutex<live::Tickets>>,
 }
 #[derive(Debug)]
 struct ErrApi(StatusCode, &'static str);
@@ -99,7 +100,20 @@ fn webhook_url(raw:&str,portal:&str)->Option<reqwest::Url>{
 }
 
 async fn headers(State(a):State<App>, req:axum::extract::Request,next:Next)->Response {
-    let mut res=next.run(req).await; let h=res.headers_mut();
+    // Log the handshake outcome, even when Axum rejects the Upgrade extractor
+    // before the handler runs. Never log cookie values, tickets or query strings.
+    let ws_probe=if req.uri().path()=="/live" {
+        let h=req.headers();
+        Some((h.contains_key(header::UPGRADE),h.contains_key(header::CONNECTION),
+            h.contains_key(header::ORIGIN),h.contains_key(header::COOKIE),
+            h.contains_key("sec-websocket-protocol")))
+    }else{None};
+    let mut res=next.run(req).await;
+    if let Some((upgrade,connection,origin,cookie,protocol))=ws_probe {
+        println!("[REVIEW_WS_HTTP] status={} upgrade={} connection={} origin={} cookie={} protocol={}",
+            res.status().as_u16(),upgrade,connection,origin,cookie,protocol);
+    }
+    let h=res.headers_mut();
     h.insert(header::CACHE_CONTROL,HeaderValue::from_static("no-store"));
     h.insert("referrer-policy",HeaderValue::from_static("no-referrer"));
     h.insert("x-content-type-options",HeaderValue::from_static("nosniff"));
@@ -231,7 +245,8 @@ async fn make_session(a:&App,uid:i64)->R<String>{
     let t=format!("{}{}",Uuid::new_v4().simple(),Uuid::new_v4().simple());
     sqlx::query("INSERT INTO sessions(token_hash,user_id,expires_at) VALUES($1,$2,now()+interval '15 minutes')").bind(digest(t.as_bytes())).bind(uid).execute(&a.db).await.map_err(db_err)?;Ok(t)
 }
-async fn session_user(a:&App,t:&str)->R<i64>{if t.len()!=64{return Err(denied())} let uid:i64=sqlx::query_scalar("SELECT user_id FROM sessions WHERE token_hash=$1 AND expires_at>now()").bind(digest(t.as_bytes())).fetch_optional(&a.db).await.map_err(db_err)?.ok_or_else(denied)?;require_reviewer(a,uid)?;Ok(uid)}
+async fn session_user(a:&App,t:&str)->R<i64>{if t.len()!=64{return Err(denied())} session_user_hash(a,&digest(t.as_bytes())).await}
+async fn session_user_hash(a:&App,hash:&str)->R<i64>{let uid:i64=sqlx::query_scalar("SELECT user_id FROM sessions WHERE token_hash=$1 AND expires_at>now()").bind(hash).fetch_optional(&a.db).await.map_err(db_err)?.ok_or_else(denied)?;require_reviewer(a,uid)?;Ok(uid)}
 fn page(title:&str,body:&str)->Html<String>{Html(format!(r#"<!doctype html><html lang="ru"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>{}</title><style>body{{margin:20px auto;padding:0 20px;max-width:1100px;background:#f3f6fa;font:15px system-ui;color:#17283b}}h1{{font-size:24px}}section,form.card{{background:white;border:1px solid #d7dfe9;border-radius:12px;padding:18px;margin:12px 0}}.fields{{display:grid;grid-template-columns:repeat(auto-fit,minmax(280px,1fr));gap:14px}}label{{display:block;font-size:13px;font-weight:600}}input,textarea,select{{display:block;width:100%;box-sizing:border-box;padding:9px;margin-top:5px;border:1px solid #bbc6d4;border-radius:6px;font:inherit}}button,a.btn{{display:inline-block;background:#1765a6;color:white;border:0;border-radius:7px;padding:10px 16px;font:inherit;cursor:pointer;text-decoration:none}}small{{overflow-wrap:anywhere;color:#556}}.note{{border-left:4px solid #d39130;background:#fff8e9;padding:12px}}a{{color:#1765a6}}pre{{white-space:pre-wrap;overflow-wrap:anywhere}}</style></head><body>{}</body></html>"#,esc(title),body))}
 fn edit_page(a:&App,r:&Review,s:&str)->Html<String>{
     let mut b=format!(r#"<h1>{}</h1><small>{}</small><p>Статус: <b>{}</b> · Тип: {}</p><p class="note">Первоначальная причина проверки: {}</p><form method="post" target="_blank" action="{}document/{}"><input type="hidden" name="session" value="{}"><button name="mode" value="preview">Открыть оригинал</button> <button name="mode" value="download">Скачать оригинал</button></form>"#,esc(&format!("{} {}",r.filename,r.title_suffix)),esc(&r.job_id),esc(ru::state(&r.state)),esc(label_kind(&r.effective_type)),esc(ru::reason(&r.reason)),esc(&a.base),r.id,esc(s));
@@ -428,10 +443,10 @@ async fn main()->anyhow::Result<()> {
         anyhow::ensure!(valid_app_code(&code),"stored app code invalid");let _=app_code.set(code);
     }
     let (live_changes,_)=tokio::sync::broadcast::channel(256);
-    let a=App{live_changes,live_slots:Arc::new(tokio::sync::Semaphore::new(128)),db,http:reqwest::Client::builder().redirect(reqwest::redirect::Policy::none()).timeout(Duration::from_secs(20)).build()?,portal,base,app_code,webhook,notify_enabled,review_users,install_lock:Arc::new(Mutex::new(()))};
+    let a=App{live_changes,live_tickets:Arc::new(Mutex::new(live::Tickets::default())),live_slots:Arc::new(tokio::sync::Semaphore::new(128)),db,http:reqwest::Client::builder().redirect(reqwest::redirect::Policy::none()).timeout(Duration::from_secs(20)).build()?,portal,base,app_code,webhook,notify_enabled,review_users,install_lock:Arc::new(Mutex::new(()))};
     let aw=a.clone();tokio::spawn(async move{loop{if worker_once(&aw).await.is_err(){eprintln!("notification worker operation failed")}tokio::time::sleep(Duration::from_secs(30)).await;}});
     broker::start(a.clone())?;
-    let router=Router::new().route("/",get(app_get).post(app_post)).route("/health",get(health)).route("/install.js",get(install_js)).route("/assets/review-index.js",get(index_js)).route("/assets/review-live.js",get(live::script)).route("/live",get(live::upgrade)).route("/live/session",get(live::session_status)).route("/auth/bitrix",post(auth_post)).route("/cabinet",get(cabinet))
+    let router=Router::new().route("/",get(app_get).post(app_post)).route("/health",get(health)).route("/install.js",get(install_js)).route("/assets/review-index.js",get(index_js)).route("/assets/review-live.js",get(live::script)).route("/live",get(live::upgrade)).route("/live/ticket",post(live::issue_ticket)).route("/live/session",get(live::session_status)).route("/auth/bitrix",post(auth_post)).route("/cabinet",get(cabinet))
         .route("/submit/{id}",post(submit)).route("/reclassify/{id}",post(reclassify)).route("/document/{id}",post(document)).layer(DefaultBodyLimit::max(1024*1024))
         .layer(middleware::from_fn_with_state(a.clone(),headers)).with_state(a);
     let listener=tokio::net::TcpListener::bind("127.0.0.1:8091").await?;println!("sbis-review-service listening on 127.0.0.1:8091");axum::serve(listener,router).await?;Ok(())

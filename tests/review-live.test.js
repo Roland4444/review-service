@@ -3,82 +3,113 @@ const fs = require('node:fs');
 const vm = require('node:vm');
 const source = fs.readFileSync(require('node:path').join(__dirname,'../assets/review-live.js'),'utf8');
 const base='https://review.example/sbis-review/';
+const token='a'.repeat(64), token2='b'.repeat(64);
+const flush=()=>new Promise(r=>setImmediate(r));
 function setup(opts={}) {
-  const calls=[], sockets=[], timers=new Map(), listeners={}, windowListeners={};
+  const calls=[], sockets=[], timers=new Map(), listeners={}, windowListeners={}, requests=[];
   let timerId=0;
   const status={
-    dataset:{url:base+'live?review_id=abc',revision:opts.revision||'2:RECLASSIFY_PENDING',editable:String(!!opts.editable),login:base+'?review_id=abc',sessionUrl:base+'live/session'},
+    dataset:{url:base+'live?review_id=abc',revision:opts.revision||'2:RECLASSIFY_PENDING',editable:String(!!opts.editable),login:base+'?review_id=abc',ticketUrl:base+'live/ticket?review_id=abc'},
     textContent:'',appendChild(node){calls.push(['link',node.href,node.textContent]);}
   };
   class Socket {
-    constructor(url){this.url=url;sockets.push(this);}
+    constructor(url,protocols){this.url=url;this.protocols=Array.from(protocols);sockets.push(this);}
     close(){this.closed=true;}
-    open(){this.onopen();}
+    open(protocol='sbis-review.v1'){this.protocol=protocol;this.onopen();}
     sendMessage(m){this.onmessage({data:JSON.stringify(m)});}
     disconnect(code=1006){this.onclose({code});}
   }
   const location={href:base+'cabinet?review_id=abc',origin:'https://review.example',reload(){calls.push('reload')},replace(url){calls.push(['replace',url])}};
   const window={location,addEventListener(n,f){windowListeners[n]=f},confirm(){return false}};
   const document={getElementById:()=>status,addEventListener(n,f){listeners[n]=f},createElement(){return {addEventListener(){}}}};
-  const ctx={document,window,WebSocket:Socket,URL,JSON,fetch(){calls.push('session-check');return Promise.resolve({status:opts.sessionStatus||204})},
+  const ctx={document,window,WebSocket:Socket,URL,JSON,AbortController,fetch(url,options){
+      requests.push({url,options});
+      if(opts.fetch)return opts.fetch(url,options);
+      let code=opts.ticketStatus||200;
+      return Promise.resolve({status:code,ok:code===200,json:async()=>({ticket:requests.length===1?token:token2})});
+    },
     setTimeout(f,ms){timers.set(++timerId,{f,ms});return timerId},clearTimeout(id){timers.delete(id)}};
   vm.runInNewContext(source,ctx);
   function timer(ms){let next=[...timers].find(([,v])=>v.ms===ms);assert.ok(next,'timer '+ms);timers.delete(next[0]);next[1].f()}
-  return {calls,sockets,status,listeners,windowListeners,timer};
+  return {calls,sockets,status,listeners,windowListeners,timer,requests};
 }
+async function ready(opts){let t=setup(opts);await flush();return t;}
 (async()=>{
-  let t=setup(),s=t.sockets[0];
+  let t=await ready(),s=t.sockets[0];
+  assert.equal(t.requests[0].url,base+'live/ticket?review_id=abc');
+  assert.equal(t.requests[0].options.method,'POST');
+  assert.equal(t.requests[0].options.credentials,'same-origin');
+  assert.equal(t.requests[0].options.headers['X-SBIS-Review-Live'],'1');
   assert.equal(s.url,'wss://review.example/sbis-review/live?review_id=abc');
+  assert.deepEqual(s.protocols,['sbis-review.v1','ticket.'+token]);
+  assert.ok(!s.url.includes(token));
   s.open();s.sendMessage({type:'snapshot',revision:'2:RECLASSIFY_PENDING'});
   assert.equal(t.calls.length,0);
+  assert.match(t.status.textContent,/Канал обновлений подключён/);
   s.sendMessage({type:'heartbeat'});assert.equal(t.calls.length,0);
   s.sendMessage({type:'snapshot',revision:'3:OPEN'});
   assert.deepEqual(t.calls,['reload']);assert.equal(s.closed,true);
 
-  // Result arrived after HTML generation but before socket connected.
-  t=setup();t.sockets[0].sendMessage({type:'snapshot',revision:'3:DUPLICATE'});
-  assert.deepEqual(t.calls,['reload']);
-
-  // List revision changes when a document is registered or closed.
-  t=setup({revision:'hash-a'});t.sockets[0].sendMessage({type:'snapshot',revision:'hash-b'});
-  assert.deepEqual(t.calls,['reload']);
-
-  // A normal disconnect + missed update; reconnect reads current snapshot.
-  t=setup();s=t.sockets[0];s.disconnect();t.timer(500);
+  // Reconnect obtains fresh ticket; never reuses redeemed ticket.
+  t=await ready();s=t.sockets[0];s.disconnect();assert.match(t.status.textContent,/Upgrade не прошёл/);
+  t.timer(500);await flush();
   assert.equal(t.sockets.length,2);
-  t.sockets[1].sendMessage({type:'snapshot',revision:'3:OPEN'});
-  assert.deepEqual(t.calls,['session-check','reload']);
+  assert.deepEqual(t.sockets[1].protocols,['sbis-review.v1','ticket.'+token2]);
+  t.sockets[1].open();t.sockets[1].sendMessage({type:'snapshot',revision:'3:OPEN'});
+  assert.deepEqual(t.calls,['reload']);
 
-  // No unsaved changes in an OPEN form => safe auto refresh.
-  t=setup({editable:true,revision:'1:OPEN'});t.sockets[0].sendMessage({type:'snapshot',revision:'2:RECLASSIFY_PENDING'});assert.deepEqual(t.calls,['reload']);
+  // List changes and result that raced initial HTML.
+  t=await ready({revision:'hash-a'});s=t.sockets[0];s.open();s.sendMessage({type:'snapshot',revision:'hash-b'});
+  assert.deepEqual(t.calls,['reload']);
 
   // Dirty form never reloads automatically.
-  t=setup({editable:true,revision:'1:OPEN'});
+  t=await ready({editable:true,revision:'1:OPEN'});s=t.sockets[0];s.open();
   t.listeners.input({target:{closest(){return true}}});
-  t.sockets[0].sendMessage({type:'snapshot',revision:'2:RECLASSIFY_PENDING'});
-  assert.equal(t.calls[0][0],'link');assert.ok(!t.calls.includes('reload'));assert.match(t.status.textContent,/другим сотрудником/);
+  s.sendMessage({type:'snapshot',revision:'2:RECLASSIFY_PENDING'});
+  assert.equal(t.calls[0][0],'link');assert.ok(!t.calls.includes('reload'));assert.ok(s.closed);
 
-  // Expiry while pending => SDK reauthorization retaining document.
-  t=setup();t.sockets[0].sendMessage({type:'session_expired'});
+  // Expiry from authenticated ticket endpoint.
+  t=await ready({ticketStatus:403});assert.equal(t.sockets.length,0);
   assert.deepEqual(t.calls,[['replace',base+'?review_id=abc']]);
 
-  // Expired session during upgrade is recognized via session endpoint.
-  t=setup({sessionStatus:403});t.sockets[0].disconnect();await new Promise(r=>setImmediate(r));
-  assert.deepEqual(t.calls,['session-check',['replace',base+'?review_id=abc']]);
+  // Expiry over the socket.
+  t=await ready();s=t.sockets[0];s.open();s.sendMessage({type:'session_expired'});
+  assert.deepEqual(t.calls,[['replace',base+'?review_id=abc']]);
 
-  // Dirty input remains intact if session expires.
-  t=setup({editable:true});t.listeners.change({target:{closest(){return true}}});
+  // Dirty inputs stay intact on expiry.
+  t=await ready({editable:true});t.listeners.change({target:{closest(){return true}}});
   t.sockets[0].disconnect(4001);assert.equal(t.calls[0][0],'link');assert.match(t.status.textContent,/Сеанс закончился/);
 
-  // Browser navigations and submits stop socket.
-  t=setup({editable:true});t.listeners.submit({target:{matches(){return true}}});assert.equal(t.sockets[0].closed,true);
-  t.sockets[0].sendMessage({type:'snapshot',revision:'changed'});assert.equal(t.calls.length,0);
+  // Submit cancels connection.
+  t=await ready({editable:true});s=t.sockets[0];s.open();
+  t.listeners.submit({target:{matches(){return true}}});assert.equal(s.closed,true);
+  s.sendMessage({type:'snapshot',revision:'changed'});assert.equal(t.calls.length,0);
 
-  // Application heartbeat watchdog detects silent broken proxies.
-  t=setup();t.timer(45000);assert.equal(t.sockets[0].closed,true);
+  // Proxy accepts socket but cannot negotiate protocol.
+  t=await ready();s=t.sockets[0];s.open('');assert.ok(s.closed);assert.match(t.status.textContent,/не согласовал протокол/);
 
-  // BFCache pages reconnect and receive snapshots.
-  t=setup();t.windowListeners.pagehide();t.windowListeners.pageshow({persisted:true});assert.equal(t.sockets.length,2);
-  t.sockets[1].sendMessage({type:'snapshot',revision:'3:OPEN'});assert.deepEqual(t.calls,['reload']);
-  console.log('PASS 12/12 WebSocket UI scenarios');
+  // Handshake and heartbeat timeouts are separate.
+  t=await ready();s=t.sockets[0];t.timer(10000);assert.ok(s.closed);assert.match(t.status.textContent,/Upgrade/);
+  t=await ready();s=t.sockets[0];s.open();t.timer(45000);assert.ok(s.closed);
+
+  // HTTP ticket failure never starts an unauthorized socket.
+  t=await ready({ticketStatus:502});assert.equal(t.sockets.length,0);assert.match(t.status.textContent,/HTTP 502/);
+  t=await ready({ticketStatus:400});assert.equal(t.sockets.length,0);assert.match(t.status.textContent,/HTTP 400/);assert.equal(t.calls.length,0);
+
+  // Cancel pending HTTP request on navigation, even if it resolves later.
+  let resolve;
+  t=setup({fetch:()=>new Promise(r=>{resolve=r})});
+  t.windowListeners.pagehide();assert.ok(t.requests[0].options.signal.aborted);
+  resolve({status:200,ok:true,json:async()=>({ticket:token})});await flush();
+  assert.equal(t.sockets.length,0);
+  // BFCache pages reconnect with a fresh ticket.
+  t=await ready();t.windowListeners.pagehide();t.windowListeners.pageshow({persisted:true});await flush();
+  assert.equal(t.sockets.length,2);
+  t.sockets[1].open();t.sockets[1].sendMessage({type:'snapshot',revision:'3:OPEN'});assert.deepEqual(t.calls,['reload']);
+
+  // Ticket HTTP timeout, even if fetch never settles.
+  t=setup({fetch:()=>new Promise(()=>{})});t.timer(10000);
+  assert.ok(t.requests[0].options.signal.aborted);
+  assert.match(t.status.textContent,/10 секунд/);
+  console.log('PASS 16 WebSocket UI scenarios');
 })().catch(e=>{console.error(e);process.exit(1)});
