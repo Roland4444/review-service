@@ -11,7 +11,7 @@ CREATE TABLE IF NOT EXISTS reviews (
   document_type text NOT NULL CHECK (document_type IN ('invoice','contract','supplement','specification')),
   request_sha256 text NOT NULL,
   UNIQUE(job_id, source_revision),
-  assigned_user_id bigint NOT NULL CHECK (assigned_user_id > 0),
+  assigned_user_id bigint NOT NULL CHECK (assigned_user_id >= 0),
   reason text NOT NULL,
   filename text NOT NULL,
   original bytea NOT NULL,
@@ -44,4 +44,17 @@ CREATE TABLE IF NOT EXISTS review_outbox (
  published_at timestamptz,
  received_at timestamptz,
  created_at timestamptz NOT NULL DEFAULT now()
+);
+
+-- Backward-compatible migration: zero means unassigned/shared pool. Existing rows preserved.
+ALTER TABLE reviews DROP CONSTRAINT IF EXISTS reviews_assigned_user_id_check;
+ALTER TABLE reviews ADD CONSTRAINT reviews_assigned_user_id_check CHECK (assigned_user_id >= 0);
+ALTER TABLE reviews ADD COLUMN IF NOT EXISTS title_suffix text NOT NULL DEFAULT '';
+CREATE TABLE IF NOT EXISTS review_notifications (
+ review_id uuid NOT NULL REFERENCES reviews(id),
+ user_id bigint NOT NULL CHECK(user_id>0),
+ state text NOT NULL DEFAULT 'PENDING' CHECK(state IN ('PENDING','SENT','FAILED')),
+ attempts integer NOT NULL DEFAULT 0,
+ next_at timestamptz NOT NULL DEFAULT now(),
+ PRIMARY KEY(review_id,user_id)
 );

@@ -12,7 +12,7 @@ use chrono::NaiveDate;
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use sqlx::{postgres::PgPoolOptions, PgPool};
-use std::{collections::HashMap, env, sync::{Arc, OnceLock}, time::Duration};
+use std::{collections::{HashMap,BTreeSet}, env, sync::{Arc, OnceLock}, time::Duration};
 use tokio::sync::Mutex;
 use uuid::Uuid;
 
@@ -46,7 +46,7 @@ fn label_kind(kind:&str)->&'static str {match kind {"invoice"=>"Счёт","contr
 struct App {
     db: PgPool, http: reqwest::Client, portal: String, base: String,
     app_code: Arc<OnceLock<String>>, webhook: Option<reqwest::Url>, notify_enabled: bool,
-    install_lock: Arc<Mutex<()>>,
+    install_lock: Arc<Mutex<()>>, review_users: Arc<BTreeSet<i64>>,
 }
 #[derive(Debug)]
 struct ErrApi(StatusCode, &'static str);
@@ -55,6 +55,21 @@ impl IntoResponse for ErrApi {
     fn into_response(self) -> Response { (self.0, Json(json!({"error":self.1}))).into_response() }
 }
 fn bad(s: &'static str) -> ErrApi { ErrApi(StatusCode::BAD_REQUEST,s) }
+fn parse_review_users(raw:&str)->anyhow::Result<BTreeSet<i64>> {
+    let ids=raw.split(',').map(|s|s.trim().parse::<i64>()).collect::<Result<BTreeSet<_>,_>>()?;
+    anyhow::ensure!(!ids.is_empty() && ids.iter().all(|id|*id>0),"REVIEW_USER_IDS must contain positive user IDs");
+    Ok(ids)
+}
+fn require_reviewer(a:&App,uid:i64)->R<()> { if a.review_users.contains(&uid){Ok(())}else{Err(denied())} }
+fn review_trace(event:&str,id:&str,elapsed_ms:u128) {
+    let row=json!({"service":"review","event":event,"id":id,"unix_ms":chrono::Utc::now().timestamp_millis(),"pid":std::process::id(),"elapsed_ms":elapsed_ms as u64}).to_string();
+    println!("{row}");
+    let path=env::var("SBIS_TRANSPORT_LOG").unwrap_or_else(|_|"review-timings.jsonl".into());
+    use std::io::Write;
+    if let Err(e)=std::fs::OpenOptions::new().create(true).append(true).open(path).and_then(|mut f|f.write_all(format!("{row}\n").as_bytes())){
+        eprintln!("[REVIEW] timing log write failed: {}",e.kind());
+    }
+}
 fn denied() -> ErrApi { ErrApi(StatusCode::FORBIDDEN,"access_denied") }
 fn missing() -> ErrApi { ErrApi(StatusCode::NOT_FOUND,"not_found") }
 fn conflict() -> ErrApi { ErrApi(StatusCode::CONFLICT,"state_or_version_conflict") }
@@ -135,6 +150,7 @@ struct BitrixStart { domain: String, access_token: String }
 async fn auth_post(State(a):State<App>,Json(f):Json<BitrixStart>)->R<Response> {
     if f.domain.trim().to_ascii_lowercase()!=a.portal || !(12..=4096).contains(&f.access_token.len()) {return Err(denied())}
     let uid=current(&a,&f.access_token).await?;
+    require_reviewer(&a,uid)?;
     let session=make_session(&a,uid).await?;
     // Registration of links is separate from authentication. A REST placement
     // failure must not block a verified employee from opening their cabinet.
@@ -169,32 +185,38 @@ async fn cabinet_page(a:&App,q:&HashMap<String,String>,h:&HeaderMap)->R<Html<Str
     if let Some(id)=q.get("review_id") {
         let id=Uuid::parse_str(id).map_err(|_|missing())?;
         let r=load_owned(a,id,uid).await?;
+        review_trace("REVIEW_OPEN",&r.request_id,0);
         return Ok(edit_page(a,&r,session));
     }
-    let rows:Vec<ListRow>=sqlx::query_as("SELECT id,job_id,reason,state,filename FROM reviews WHERE assigned_user_id=$1 ORDER BY created_at DESC LIMIT 200").bind(uid).fetch_all(&a.db).await.map_err(db_err)?;
-    let mut html=format!("<h1>СБИС — ручная проверка</h1><h2>Мои документы</h2><p>Пользователь №{}. Последние 200 заданий.</p>",uid);
+    let rows:Vec<ListRow>=sqlx::query_as("SELECT id,job_id,reason,state,filename,title_suffix FROM reviews ORDER BY (state='OPEN') DESC,created_at DESC LIMIT 200").fetch_all(&a.db).await.map_err(db_err)?;
+    let mut html=format!("<h1>СБИС — ручная проверка</h1><h2>Общая очередь проверки</h2><p>Пользователь №{}. Последние 200 заданий.</p>",uid);
     if a.app_code.get().is_none(){html.push_str("<p class=\"note\">Вход выполнен. Регистрация ссылок для уведомлений ещё не подтверждена. Обновите список через несколько секунд; при ошибке обратитесь к администратору.</p>");}
-    if rows.is_empty(){html.push_str("<p>Нет назначенных документов.</p>")}
-    for r in rows {html.push_str(&format!("<section><b>{}</b> · {}<p>{}</p><small>{}</small><p><a href=\"{}cabinet?review_id={}\">Открыть документ</a></p></section>",esc(&r.filename),esc(&r.state),esc(&r.reason),esc(&r.job_id),esc(&a.base),r.id));}
-    Ok(page("Мои документы",&html))
+    if rows.is_empty(){html.push_str("<p>Нет документов для проверки.</p>")}
+    for r in rows {html.push_str(&format!("<section><b>{}</b> · {}<p>{}</p><small>{}</small><p><a href=\"{}cabinet?review_id={}\">Открыть документ</a></p></section>",esc(&format!("{} {}",r.filename,r.title_suffix)),esc(&r.state),esc(&r.reason),esc(&r.job_id),esc(&a.base),r.id));}
+    Ok(page("Общая очередь проверки",&html))
 }
 #[derive(sqlx::FromRow)]
-struct ListRow {id:Uuid,job_id:String,reason:String,state:String,filename:String}
+struct ListRow {id:Uuid,job_id:String,reason:String,state:String,filename:String,title_suffix:String}
 #[derive(sqlx::FromRow)]
-struct Review {id:Uuid,job_id:String,request_id:String,source_revision:i64,document_type:String,original_sha256:String,reason:String,filename:String,initial_fields:Value,corrected_fields:Option<Value>,state:String,version:i64}
-async fn load_owned(a:&App,id:Uuid,uid:i64)->R<Review>{sqlx::query_as("SELECT id,job_id,request_id,source_revision,document_type,original_sha256,reason,filename,initial_fields,corrected_fields,state,version FROM reviews WHERE id=$1 AND assigned_user_id=$2").bind(id).bind(uid).fetch_optional(&a.db).await.map_err(db_err)?.ok_or_else(missing)}
+struct Review {id:Uuid,job_id:String,request_id:String,source_revision:i64,document_type:String,original_sha256:String,reason:String,filename:String,title_suffix:String,initial_fields:Value,corrected_fields:Option<Value>,state:String,version:i64}
+async fn load_owned(a:&App,id:Uuid,uid:i64)->R<Review>{require_reviewer(a,uid)?;sqlx::query_as("SELECT id,job_id,request_id,source_revision,document_type,original_sha256,reason,filename,title_suffix,initial_fields,corrected_fields,state,version FROM reviews WHERE id=$1").bind(id).fetch_optional(&a.db).await.map_err(db_err)?.ok_or_else(missing)}
 async fn make_session(a:&App,uid:i64)->R<String>{
     let t=format!("{}{}",Uuid::new_v4().simple(),Uuid::new_v4().simple());
     sqlx::query("INSERT INTO sessions(token_hash,user_id,expires_at) VALUES($1,$2,now()+interval '15 minutes')").bind(digest(t.as_bytes())).bind(uid).execute(&a.db).await.map_err(db_err)?;Ok(t)
 }
-async fn session_user(a:&App,t:&str)->R<i64>{if t.len()!=64{return Err(denied())} sqlx::query_scalar("SELECT user_id FROM sessions WHERE token_hash=$1 AND expires_at>now()").bind(digest(t.as_bytes())).fetch_optional(&a.db).await.map_err(db_err)?.ok_or_else(denied)}
+async fn session_user(a:&App,t:&str)->R<i64>{if t.len()!=64{return Err(denied())} let uid:i64=sqlx::query_scalar("SELECT user_id FROM sessions WHERE token_hash=$1 AND expires_at>now()").bind(digest(t.as_bytes())).fetch_optional(&a.db).await.map_err(db_err)?.ok_or_else(denied)?;require_reviewer(a,uid)?;Ok(uid)}
 fn page(title:&str,body:&str)->Html<String>{Html(format!(r#"<!doctype html><html lang="ru"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>{}</title><style>body{{margin:20px auto;padding:0 20px;max-width:1100px;background:#f3f6fa;font:15px system-ui;color:#17283b}}h1{{font-size:24px}}section,form.card{{background:white;border:1px solid #d7dfe9;border-radius:12px;padding:18px;margin:12px 0}}.fields{{display:grid;grid-template-columns:repeat(auto-fit,minmax(280px,1fr));gap:14px}}label{{display:block;font-size:13px;font-weight:600}}input,textarea{{display:block;width:100%;box-sizing:border-box;padding:9px;margin-top:5px;border:1px solid #bbc6d4;border-radius:6px;font:inherit}}button,a.btn{{display:inline-block;background:#1765a6;color:white;border:0;border-radius:7px;padding:10px 16px;font:inherit;cursor:pointer;text-decoration:none}}small{{overflow-wrap:anywhere;color:#556}}.note{{border-left:4px solid #d39130;background:#fff8e9;padding:12px}}a{{color:#1765a6}}pre{{white-space:pre-wrap;overflow-wrap:anywhere}}</style></head><body>{}</body></html>"#,esc(title),body))}
 fn edit_page(a:&App,r:&Review,s:&str)->Html<String>{
-    let mut b=format!("<h1>{}</h1><small>{}</small><p>Статус: <b>{}</b></p><p class=\"note\">{}</p><form method=\"post\" target=\"_blank\" action=\"{}document/{}\"><input type=\"hidden\" name=\"session\" value=\"{}\"><button>Открыть / скачать оригинал</button></form>",esc(&r.filename),esc(&r.job_id),esc(&r.state),esc(&r.reason),esc(&a.base),r.id,esc(s));
+    let mut b=format!("<h1>{}</h1><small>{}</small><p>Статус: <b>{}</b></p><p class=\"note\">{}</p><form method=\"post\" target=\"_blank\" action=\"{}document/{}\"><input type=\"hidden\" name=\"session\" value=\"{}\"><button>Открыть / скачать оригинал</button></form>",esc(&format!("{} {}",r.filename,r.title_suffix)),esc(&r.job_id),esc(&r.state),esc(&r.reason),esc(&a.base),r.id,esc(s));
     if r.state!="OPEN" {b.push_str(&format!("<section>Исправления уже переданы на проверку.<pre>{}</pre></section>",esc(&r.corrected_fields.as_ref().unwrap_or(&r.initial_fields).to_string())));return page(label_kind(&r.document_type),&b)}
     b.push_str(&format!("<form class=\"card\" method=\"post\" action=\"{}submit/{}\"><input type=\"hidden\" name=\"session\" value=\"{}\"><input type=\"hidden\" name=\"version\" value=\"{}\"><div class=\"fields\">",esc(&a.base),r.id,esc(s),r.version));
+    if is_contract(&r.document_type) {
+        b.push_str("<label>Тип документа<select name=\"document_type\">");
+        for kind in ["contract","supplement","specification"] { b.push_str(&format!("<option value=\"{}\" {}>{}</option>",kind,if kind==r.document_type.as_str(){"selected"}else{""},label_kind(kind))); }
+        b.push_str("</select></label>");
+    }
     for (key,label) in field_list(&r.document_type) {let val=scalar(&r.initial_fields[*key]);b.push_str(&format!("<label>{}<input name=\"{}\" value=\"{}\" maxlength=\"4000\"></label>",esc(label),key,esc(&val)))}
-    b.push_str("</div><p><label>Комментарий к проверке<textarea name=\"comment\" required maxlength=\"2000\" rows=\"3\"></textarea></label></p><p>Сохранение не создаёт и не изменяет карточку CRM. Исправленные данные передаются на повторную валидацию.</p><button>Подтвердить и передать на проверку</button></form>");page(label_kind(&r.document_type),&b)
+    b.push_str("</div><p><label>Комментарий к проверке<textarea name=\"comment\" required maxlength=\"2000\" rows=\"3\"></textarea></label></p><p>Сохранение не создаёт и не изменяет карточку CRM. Исправленные данные передаются на повторную валидацию.</p><button name=\"decision\" value=\"CONFIRMED\">Подтвердить и передать на проверку</button> <button name=\"decision\" value=\"NOT_DOCUMENT\">Не счёт / не договор</button></form>");page(label_kind(&r.document_type),&b)
 }
 fn digits(s:&str,n:usize)->bool{s.len()==n && s.bytes().all(|c|c.is_ascii_digit())}
 fn account_checksum(bik:&str,acc:&str,corr:bool)->bool{
@@ -236,25 +258,31 @@ fn validate_fields(v:&Value)->R<()> {
     Ok(())
 }
 async fn submit(State(a):State<App>,Path(id):Path<Uuid>,Form(f):Form<HashMap<String,String>>)->R<Html<String>>{
-    let uid=session_user(&a,required(&f,"session")?).await?;let r=load_owned(&a,id,uid).await?;
+    let started=std::time::Instant::now();let uid=session_user(&a,required(&f,"session")?).await?;let r=load_owned(&a,id,uid).await?;
     let version=required(&f,"version")?.parse::<i64>().map_err(|_|bad("version_invalid"))?;
     if r.state!="OPEN"||r.version!=version{return Err(conflict())}
     let comment=required(&f,"comment")?.trim();if comment.is_empty()||comment.chars().count()>2000{return Err(bad("comment_required"))}
+    let decision=f.get("decision").map(String::as_str).unwrap_or("CONFIRMED");
+    if !matches!(decision,"CONFIRMED"|"NOT_DOCUMENT"){return Err(bad("decision_invalid"))}
     let mut corrected=json!({});
+    if decision=="CONFIRMED" {
     for (key,_) in field_list(&r.document_type) {let s=f.get(*key).ok_or_else(||bad("missing_field"))?.trim();if s.chars().count()>4000{return Err(bad("field_too_long"))}
         corrected[*key]=if *key=="amount_kopecks" {json!(s.parse::<i64>().map_err(|_|bad("amount_invalid"))?)}else if s.is_empty(){Value::Null}else{json!(s)};
     }
-    corrected["document_type"]=json!(&r.document_type);validate_fields(&corrected)?;
+    let kind=if is_contract(&r.document_type){f.get("document_type").map(String::as_str).unwrap_or(r.document_type.as_str())}else{"invoice"};
+    if is_contract(&r.document_type)&&!is_contract(kind){return Err(bad("unknown_document_type"))}
+    corrected["document_type"]=json!(kind);validate_fields(&corrected)?;
+    }
     let mut tx=a.db.begin().await.map_err(db_err)?;
-    let n=sqlx::query("UPDATE reviews SET corrected_fields=$1,comment=$2,editor_user_id=$3,version=version+1,state='SUBMITTED',submitted_at=now() WHERE id=$4 AND assigned_user_id=$3 AND version=$5 AND state='OPEN'")
+    let n=sqlx::query("UPDATE reviews SET corrected_fields=$1,comment=$2,editor_user_id=$3,version=version+1,state='SUBMITTED',submitted_at=now() WHERE id=$4 AND version=$5 AND state='OPEN'")
         .bind(&corrected).bind(comment).bind(uid).bind(id).bind(version).execute(&mut *tx).await.map_err(db_err)?.rows_affected();if n!=1{return Err(conflict())}
-    let event=wire::ReviewEvent{request_id:r.request_id.clone(),event_id:format!("{}--decision",r.request_id),kind:"DECISION".into(),review_id:id.to_string(),job_id:r.job_id.clone(),source_revision:r.source_revision as u64,source_sha256:r.original_sha256.clone(),document_type:r.document_type.clone(),editor_user_id:uid as u64,corrected_fields_json:corrected.to_string(),comment:comment.into(),url:link(&a,id)?,decision:"CONFIRMED".into()};
-    broker::enqueue(&mut tx,&event).await.map_err(db_err)?;tx.commit().await.map_err(db_err)?;
+    let event=wire::ReviewEvent{request_id:r.request_id.clone(),event_id:format!("{}--decision",r.request_id),kind:"DECISION".into(),review_id:id.to_string(),job_id:r.job_id.clone(),source_revision:r.source_revision as u64,source_sha256:r.original_sha256.clone(),document_type:r.document_type.clone(),editor_user_id:uid as u64,corrected_fields_json:corrected.to_string(),comment:comment.into(),url:link(&a,id)?,decision:decision.into()};
+    broker::enqueue(&mut tx,&event).await.map_err(db_err)?;tx.commit().await.map_err(db_err)?;review_trace("REVIEW_DECISION_COMMIT",&event.request_id,started.elapsed().as_millis());
     Ok(page("Сохранено",&format!("<h1>Исправления сохранены</h1><p>Документ передан на повторную проверку. CRM не изменялась.</p><a href=\"{}\">Вернуться к списку</a>",esc(&format!("{}cabinet",a.base)))))
 }
 async fn document(State(a):State<App>,Path(id):Path<Uuid>,Form(f):Form<HashMap<String,String>>)->R<Response>{
-    let uid=session_user(&a,required(&f,"session")?).await?;
-    let (filename,bytes):(String,Vec<u8>)=sqlx::query_as("SELECT filename,original FROM reviews WHERE id=$1 AND assigned_user_id=$2").bind(id).bind(uid).fetch_optional(&a.db).await.map_err(db_err)?.ok_or_else(missing)?;
+    let uid=session_user(&a,required(&f,"session")?).await?;require_reviewer(&a,uid)?;
+    let (filename,bytes):(String,Vec<u8>)=sqlx::query_as("SELECT filename,original FROM reviews WHERE id=$1").bind(id).fetch_optional(&a.db).await.map_err(db_err)?.ok_or_else(missing)?;
     let pdf=filename.to_ascii_lowercase().ends_with(".pdf");
     // Only PDF is displayed inline. Never serve uploaded HTML or executable files.
     let mime=if pdf{"application/pdf"}else{"application/octet-stream"};
@@ -274,11 +302,13 @@ async fn notify(a:&App,id:Uuid,uid:i64)->R<()> {
 async fn worker_once(a:&App)->R<()> {
     sqlx::query("DELETE FROM sessions WHERE expires_at<now()").execute(&a.db).await.map_err(db_err)?;
     if !a.notify_enabled || a.app_code.get().is_none(){return Ok(())}
-    let jobs:Vec<(Uuid,i64)>=sqlx::query_as("SELECT id,assigned_user_id FROM reviews WHERE notify_state='PENDING' AND notify_next<=now() AND state='OPEN' ORDER BY created_at LIMIT 10").fetch_all(&a.db).await.map_err(db_err)?;
+    let ids:Vec<i64>=a.review_users.iter().copied().collect();
+    sqlx::query("INSERT INTO review_notifications(review_id,user_id) SELECT r.id,u.uid FROM reviews r CROSS JOIN unnest($1::bigint[]) AS u(uid) WHERE r.state='OPEN' AND r.notify_state='PENDING' ON CONFLICT DO NOTHING").bind(&ids).execute(&a.db).await.map_err(db_err)?;
+    let jobs:Vec<(Uuid,i64)>=sqlx::query_as("SELECT n.review_id,n.user_id FROM review_notifications n JOIN reviews r ON r.id=n.review_id WHERE n.state='PENDING' AND n.next_at<=now() AND r.state='OPEN' AND n.user_id=ANY($1) ORDER BY n.next_at LIMIT 20").bind(&ids).fetch_all(&a.db).await.map_err(db_err)?;
     for (id,uid) in jobs {
-        let ok=notify(a,id,uid).await.is_ok();
-        if ok{sqlx::query("UPDATE reviews SET notify_state='SENT',notify_error=NULL,notify_attempts=notify_attempts+1 WHERE id=$1").bind(id).execute(&a.db).await.map_err(db_err)?;}
-        else{sqlx::query("UPDATE reviews SET notify_attempts=notify_attempts+1,notify_state=CASE WHEN notify_attempts+1>=10 THEN 'FAILED' ELSE 'PENDING' END,notify_next=now()+interval '5 minutes',notify_error='bitrix_request_failed' WHERE id=$1").bind(id).execute(&a.db).await.map_err(db_err)?;}
+        let start=std::time::Instant::now();let ok=notify(a,id,uid).await.is_ok();review_trace(if ok{"REVIEW_NOTIFY_OK"}else{"REVIEW_NOTIFY_ERROR"},&id.to_string(),start.elapsed().as_millis());
+        if ok{sqlx::query("UPDATE review_notifications SET state='SENT',attempts=attempts+1 WHERE review_id=$1 AND user_id=$2").bind(id).bind(uid).execute(&a.db).await.map_err(db_err)?;}
+        else{sqlx::query("UPDATE review_notifications SET attempts=attempts+1,state=CASE WHEN attempts+1>=10 THEN 'FAILED' ELSE 'PENDING' END,next_at=now()+interval '5 minutes' WHERE review_id=$1 AND user_id=$2").bind(id).bind(uid).execute(&a.db).await.map_err(db_err)?;}
     }Ok(())
 }
 async fn health(State(a):State<App>)->R<Json<Value>>{let _:i32=sqlx::query_scalar("SELECT 1").fetch_one(&a.db).await.map_err(db_err)?;Ok(Json(json!({"status":"ok","service":"sbis-review-service"})))}
@@ -288,6 +318,7 @@ async fn main()->anyhow::Result<()> {
     let portal=env::var("B24_PORTAL")?;let base=env::var("PUBLIC_BASE_URL")?;
     anyhow::ensure!(portal=="relits.bitrix24.ru","unexpected portal");
     anyhow::ensure!(base=="https://idai.kenreskenres7772023777.netcraze.link/sbis-review/","unexpected base URL");
+    let review_users=Arc::new(parse_review_users(&env::var("REVIEW_USER_IDS")?)?);
     let notify_enabled=env::var("NOTIFY_ENABLED").ok().as_deref()==Some("YES");
     let raw=env::var("B24_WEBHOOK").unwrap_or_default();
     let webhook=if raw.trim().is_empty(){None}else{Some(webhook_url(raw.trim(),&portal).ok_or_else(||anyhow::anyhow!("B24_WEBHOOK must be an HTTPS webhook base URL for the configured portal"))?)};
@@ -299,7 +330,7 @@ async fn main()->anyhow::Result<()> {
     if let Some(code)=sqlx::query_scalar::<_,String>("SELECT app_code FROM b24_app WHERE singleton=true").fetch_optional(&db).await?{
         anyhow::ensure!(valid_app_code(&code),"stored app code invalid");let _=app_code.set(code);
     }
-    let a=App{db,http:reqwest::Client::builder().redirect(reqwest::redirect::Policy::none()).timeout(Duration::from_secs(20)).build()?,portal,base,app_code,webhook,notify_enabled,install_lock:Arc::new(Mutex::new(()))};
+    let a=App{db,http:reqwest::Client::builder().redirect(reqwest::redirect::Policy::none()).timeout(Duration::from_secs(20)).build()?,portal,base,app_code,webhook,notify_enabled,review_users,install_lock:Arc::new(Mutex::new(()))};
     let aw=a.clone();tokio::spawn(async move{loop{if worker_once(&aw).await.is_err(){eprintln!("notification worker operation failed")}tokio::time::sleep(Duration::from_secs(30)).await;}});
     broker::start(a.clone())?;
     let router=Router::new().route("/",get(app_get).post(app_post)).route("/health",get(health)).route("/install.js",get(install_js)).route("/assets/review-index.js",get(index_js)).route("/auth/bitrix",post(auth_post)).route("/cabinet",get(cabinet))
@@ -308,7 +339,8 @@ async fn main()->anyhow::Result<()> {
     let listener=tokio::net::TcpListener::bind("127.0.0.1:8091").await?;println!("sbis-review-service listening on 127.0.0.1:8091");axum::serve(listener,router).await?;Ok(())
 }
 #[cfg(test)]mod tests{use super::*;
-    #[test]fn basic_webhook_url(){let p="relits.bitrix24.ru";let u=webhook_url("https://relits.bitrix24.ru/rest/516/fake_token",p).unwrap();assert_eq!(u.join("im.notify.json").unwrap().as_str(),"https://relits.bitrix24.ru/rest/516/fake_token/im.notify.json");for invalid in ["http://relits.bitrix24.ru/rest/516/fake_token/","https://evil.example/rest/516/fake_token/","https://relits.bitrix24.ru/rest/516/fake_token/im.notify","https://relits.bitrix24.ru/rest/516/fake_token/?a=b","https://x@relits.bitrix24.ru/rest/516/fake_token/"]{assert!(webhook_url(invalid,p).is_none());}assert!(valid_app_code("local.1234.5678"));assert!(!valid_app_code("local../x"));}
+ #[test]fn reviewer_ids_fail_closed(){assert_eq!(parse_review_users("336, 516,336").unwrap().into_iter().collect::<Vec<_>>(),vec![336,516]);for s in ["","0","-1","336,","foo"]{assert!(parse_review_users(s).is_err());}}
+    #[test]fn basic_webhook_url(){let p="relits.bitrix24.ru";let u=webhook_url("https://relits.bitrix24.ru/rest/516/CHANGE_ME",p).unwrap();assert_eq!(u.join("im.notify.json").unwrap().as_str(),"https://relits.bitrix24.ru/rest/516/CHANGE_ME/im.notify.json");for invalid in ["http://relits.bitrix24.ru/rest/516/CHANGE_ME/","https://evil.example/rest/516/CHANGE_ME/","https://relits.bitrix24.ru/rest/516/CHANGE_ME/im.notify","https://relits.bitrix24.ru/rest/516/CHANGE_ME/?a=b","https://x@relits.bitrix24.ru/rest/516/CHANGE_ME/"]{assert!(webhook_url(invalid,p).is_none());}assert!(valid_app_code("local.1234.5678"));assert!(!valid_app_code("local../x"));}
     #[test]fn basic_bank_checksum(){assert!(account_checksum("044525411","40702810606470000072",false));assert!(account_checksum("044525411","30101810145250000411",true));assert!(!account_checksum("044525411","40702810606470000073",false));}
     #[test]fn basic_contract(){let mut v=json!({"document_type":"contract","own_number":"D-1","own_date":"2026-12-14","our_name":"A","our_inn":"3000011270","counterparty_name":"B","counterparty_inn":"3015115916","amount_rub":null,"valid_to":null});assert!(validate_fields(&v).is_ok());v["document_type"]=json!("supplement");assert!(validate_fields(&v).is_err());v["base_number"]=json!("BASE");assert!(validate_fields(&v).is_ok());}
     #[test]fn basic_escape(){assert_eq!(esc("<\"'&>"),"&lt;&quot;&#39;&amp;&gt;");}

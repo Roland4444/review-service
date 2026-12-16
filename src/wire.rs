@@ -21,6 +21,8 @@ pub struct ReviewRequest {
     pub reason: String,
     #[prost(uint64, tag="10")]
     pub source_revision: u64,
+    #[prost(string, tag="11")]
+    pub title_suffix: String,
 }
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct ReviewEvent {
