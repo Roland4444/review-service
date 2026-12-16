@@ -9,6 +9,7 @@ use axum::{
 mod broker;
 mod wire;
 mod live;
+mod ru;
 use chrono::NaiveDate;
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
@@ -57,7 +58,7 @@ struct App {
 struct ErrApi(StatusCode, &'static str);
 type R<T> = Result<T, ErrApi>;
 impl IntoResponse for ErrApi {
-    fn into_response(self) -> Response { (self.0, Json(json!({"error":self.1}))).into_response() }
+    fn into_response(self) -> Response { (self.0, Json(json!({"error":self.1,"message":ru::api_error(self.1)}))).into_response() }
 }
 fn bad(s: &'static str) -> ErrApi { ErrApi(StatusCode::BAD_REQUEST,s) }
 fn parse_review_users(raw:&str)->anyhow::Result<BTreeSet<i64>> {
@@ -181,7 +182,7 @@ fn review_cookie(h:&HeaderMap)->R<&str>{
 async fn cabinet(State(a):State<App>,Query(q):Query<HashMap<String,String>>,h:HeaderMap)->Response {
     match cabinet_page(&a,&q,&h).await {
         Ok(html)=>html.into_response(),
-        Err(e)=>(e.0,page("СБИС — вход",&format!("<h1>Не удалось открыть кабинет</h1><p>Код: {}</p><p><a href=\"{}\">Войти через Битрикс24</a></p>",esc(e.1),esc(&a.base)))).into_response(),
+        Err(e)=>(e.0,page("СБИС — вход",&format!("<h1>Не удалось открыть кабинет</h1><p>{}</p><p><a href=\"{}\">Войти через Битрикс24</a></p>",esc(ru::api_error(e.1)),esc(&a.base)))).into_response(),
     }
 }
 async fn cabinet_page(a:&App,q:&HashMap<String,String>,h:&HeaderMap)->R<Html<String>> {
@@ -204,12 +205,8 @@ async fn cabinet_page(a:&App,q:&HashMap<String,String>,h:&HeaderMap)->R<Html<Str
         html.push_str(&format!("<h2 id=\"{}\">{} ({})</h2>",anchor,heading,group.len()));
         if group.is_empty(){html.push_str("<p>Нет документов.</p>");}
         for r in group {
-            let state=match r.state.as_str() {
-                "OPEN"=>"Ожидает проверки","RECLASSIFY_PENDING"=>"Распознавание",
-                "DUPLICATE"=>"Договор уже создан","SUBMITTED"=>"Передано на проверку",
-                "ACKNOWLEDGED"=>"Получено Lisp",_=>r.state.as_str()
-            };
-            html.push_str(&format!("<section><b>{}</b> · {}<p>{}</p><small>{}</small><p><a href=\"{}cabinet?review_id={}\">Открыть документ</a>",esc(&format!("{} {}",r.filename,r.title_suffix)),esc(state),esc(&r.reason),esc(&r.job_id),esc(&a.base),r.id));
+            let state=ru::state(&r.state);
+            html.push_str(&format!("<section><b>{}</b> · {}<p>{}</p><small>{}</small><p><a href=\"{}cabinet?review_id={}\">Открыть документ</a>",esc(&format!("{} {}",r.filename,r.title_suffix)),esc(state),esc(ru::reason(&r.reason)),esc(&r.job_id),esc(&a.base),r.id));
             if r.state=="DUPLICATE" {
                 if let Some(item)=r.resolved_item_id {
                     html.push_str(&format!(" · <a target=\"_blank\" rel=\"noopener\" href=\"https://{}/crm/type/1140/details/{}/\">Карточка договора №{}</a>",esc(&a.portal),item,item));
@@ -237,9 +234,12 @@ async fn make_session(a:&App,uid:i64)->R<String>{
 async fn session_user(a:&App,t:&str)->R<i64>{if t.len()!=64{return Err(denied())} let uid:i64=sqlx::query_scalar("SELECT user_id FROM sessions WHERE token_hash=$1 AND expires_at>now()").bind(digest(t.as_bytes())).fetch_optional(&a.db).await.map_err(db_err)?.ok_or_else(denied)?;require_reviewer(a,uid)?;Ok(uid)}
 fn page(title:&str,body:&str)->Html<String>{Html(format!(r#"<!doctype html><html lang="ru"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>{}</title><style>body{{margin:20px auto;padding:0 20px;max-width:1100px;background:#f3f6fa;font:15px system-ui;color:#17283b}}h1{{font-size:24px}}section,form.card{{background:white;border:1px solid #d7dfe9;border-radius:12px;padding:18px;margin:12px 0}}.fields{{display:grid;grid-template-columns:repeat(auto-fit,minmax(280px,1fr));gap:14px}}label{{display:block;font-size:13px;font-weight:600}}input,textarea,select{{display:block;width:100%;box-sizing:border-box;padding:9px;margin-top:5px;border:1px solid #bbc6d4;border-radius:6px;font:inherit}}button,a.btn{{display:inline-block;background:#1765a6;color:white;border:0;border-radius:7px;padding:10px 16px;font:inherit;cursor:pointer;text-decoration:none}}small{{overflow-wrap:anywhere;color:#556}}.note{{border-left:4px solid #d39130;background:#fff8e9;padding:12px}}a{{color:#1765a6}}pre{{white-space:pre-wrap;overflow-wrap:anywhere}}</style></head><body>{}</body></html>"#,esc(title),body))}
 fn edit_page(a:&App,r:&Review,s:&str)->Html<String>{
-    let mut b=format!(r#"<h1>{}</h1><small>{}</small><p>Статус: <b>{}</b> · Тип: {}</p><p class="note">Первоначальная причина проверки: {}</p><form method="post" target="_blank" action="{}document/{}"><input type="hidden" name="session" value="{}"><button name="mode" value="preview">Открыть оригинал</button> <button name="mode" value="download">Скачать оригинал</button></form>"#,esc(&format!("{} {}",r.filename,r.title_suffix)),esc(&r.job_id),esc(&r.state),esc(label_kind(&r.effective_type)),esc(&r.reason),esc(&a.base),r.id,esc(s));
+    let mut b=format!(r#"<h1>{}</h1><small>{}</small><p>Статус: <b>{}</b> · Тип: {}</p><p class="note">Первоначальная причина проверки: {}</p><form method="post" target="_blank" action="{}document/{}"><input type="hidden" name="session" value="{}"><button name="mode" value="preview">Открыть оригинал</button> <button name="mode" value="download">Скачать оригинал</button></form>"#,esc(&format!("{} {}",r.filename,r.title_suffix)),esc(&r.job_id),esc(ru::state(&r.state)),esc(label_kind(&r.effective_type)),esc(ru::reason(&r.reason)),esc(&a.base),r.id,esc(s));
     b.insert_str(0,&format!(r#"<nav style="margin-bottom:16px"><a class="btn" href="{}cabinet">← К списку документов</a></nav>"#,esc(&a.base)));
     b.push_str(&live::markup(a,Some(r.id),&live::document_revision(r.version,&r.state),r.state=="OPEN"));
+    if ru::reason(&r.reason)==ru::UNKNOWN_REASON {
+        b.push_str(&format!("<details><summary>Технические сведения об ошибке</summary><pre>{}</pre></details>",esc(&r.reason)));
+    }
     if r.state=="DUPLICATE" {
         if let Some(item)=r.resolved_item_id {
             b.push_str(&format!(r#"<section><h2>Договор уже создан</h2><p>Этот экземпляр исключён из ручной проверки. Повторная карточка не создавалась.</p><a class="btn" target="_blank" rel="noopener" href="https://{}/crm/type/1140/details/{}/">Открыть договор №{}</a></section>"#,esc(&a.portal),item,item));
@@ -252,7 +252,10 @@ fn edit_page(a:&App,r:&Review,s:&str)->Html<String>{
     }
     if r.state!="OPEN" {b.push_str(&format!("<section>Исправления сохранены и переданы на проверку. Этот статус не подтверждает создание карточки CRM.<pre>{}</pre></section>",esc(&r.corrected_fields.as_ref().unwrap_or(&r.initial_fields).to_string())));return page(label_kind(&r.effective_type),&b)}
     if let Some(err)=&r.reclass_error {
-        b.push_str(&format!("<p class=\"note\">{}. Проверьте оригинал и заполните недостающие поля либо повторите распознавание.</p>",esc(err)));
+        b.push_str(&format!("<p class=\"note\">{} Проверьте оригинал и заполните недостающие поля либо повторите распознавание.</p>",esc(ru::reason(err))));
+        if ru::reason(err)==ru::UNKNOWN_REASON {
+            b.push_str(&format!("<details><summary>Технические сведения о распознавании</summary><pre>{}</pre></details>",esc(err)));
+        }
     }
     b.push_str(&format!(r#"<form class="card" method="post" action="{}reclassify/{}"><input type="hidden" name="session" value="{}"><input type="hidden" name="version" value="{}"><label>Тип документа <select name="document_type">"#,esc(&a.base),r.id,esc(s),r.version));
     for kind in ["invoice","contract","supplement","specification","act","upd","vat_invoice","other"] {

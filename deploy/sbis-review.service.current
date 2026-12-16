@@ -1,0 +1,18 @@
+[Unit]
+Description=SBIS Review Service (Rust Axum)
+After=network-online.target postgresql.service
+Wants=network-online.target
+[Service]
+Type=simple
+User=administrator
+Group=administrator
+WorkingDirectory=/home/administrator/rust/review-service
+ExecStart=/bin/bash /home/administrator/rust/review-service/run.sh
+Restart=always
+RestartSec=5
+Environment=RUST_LOG=info
+Environment=RUST_BACKTRACE=1
+StandardOutput=journal
+StandardError=journal
+[Install]
+WantedBy=multi-user.target
