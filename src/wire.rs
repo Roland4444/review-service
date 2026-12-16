@@ -64,3 +64,23 @@ pub struct ReviewReceipt {
     #[prost(string, tag="4")]
     pub source_sha256: String,
 }
+
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct ReviewReclassifyResult {
+    #[prost(string, tag="1")]
+    pub request_id: String,
+    #[prost(string, tag="2")]
+    pub event_id: String,
+    #[prost(string, tag="3")]
+    pub review_id: String,
+    #[prost(string, tag="4")]
+    pub source_sha256: String,
+    #[prost(string, tag="5")]
+    pub target_type: String,
+    #[prost(string, tag="6")]
+    pub recognized_fields_json: String,
+    #[prost(string, tag="7")]
+    pub error: String,
+    #[prost(uint64, tag="8")]
+    pub source_revision: u64,
+}

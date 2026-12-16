@@ -17,7 +17,7 @@ message ReviewRequest {
 message ReviewEvent {
  string request_id = 1;
  string event_id = 2;
- string kind = 3; // REGISTERED or DECISION
+ string kind = 3; // REGISTERED, DECISION or RECLASSIFY
  string review_id = 4;
  string job_id = 5;
  uint64 source_revision = 6;
@@ -27,11 +27,23 @@ message ReviewEvent {
  string corrected_fields_json = 10;
  string comment = 11;
  string url = 12;
- string decision = 13; // CONFIRMED or NOT_DOCUMENT; downstream validation required
+ string decision = 13; // CONFIRMED, NOT_DOCUMENT or RECLASSIFY; downstream validation required
 }
 message ReviewReceipt {
  string request_id = 1;
  string event_id = 2;
  string review_id = 3;
  string source_sha256 = 4;
+}
+
+// Recognition result for the existing card. No new ReviewRequest or CRM write.
+message ReviewReclassifyResult {
+ string request_id = 1;
+ string event_id = 2;
+ string review_id = 3;
+ string source_sha256 = 4;
+ string target_type = 5;
+ string recognized_fields_json = 6;
+ string error = 7;
+ uint64 source_revision = 8;
 }

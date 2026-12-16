@@ -58,3 +58,16 @@ CREATE TABLE IF NOT EXISTS review_notifications (
  next_at timestamptz NOT NULL DEFAULT now(),
  PRIMARY KEY(review_id,user_id)
 );
+
+-- 0.3.1: same review UUID, immutable source request, editable effective type.
+ALTER TABLE reviews ADD COLUMN IF NOT EXISTS selected_type text;
+ALTER TABLE reviews ADD COLUMN IF NOT EXISTS reclass_event_id text;
+ALTER TABLE reviews ADD COLUMN IF NOT EXISTS reclass_error text;
+ALTER TABLE reviews DROP CONSTRAINT IF EXISTS reviews_state_check;
+ALTER TABLE reviews ADD CONSTRAINT reviews_state_check CHECK (state IN ('OPEN','SUBMITTED','ACKNOWLEDGED','RECLASSIFY_PENDING'));
+CREATE TABLE IF NOT EXISTS review_reclass_results (
+  event_id text PRIMARY KEY REFERENCES review_outbox(event_id),
+  request_id text NOT NULL REFERENCES reviews(request_id),
+  payload_sha256 text NOT NULL,
+  applied_at timestamptz NOT NULL DEFAULT now()
+);

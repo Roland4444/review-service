@@ -40,7 +40,9 @@ const CONTRACT_FIELDS: &[(&str,&str)] = &[
 ];
 fn is_contract(kind:&str)->bool {matches!(kind,"contract"|"supplement"|"specification")}
 fn field_list(kind:&str)->&'static [(&'static str,&'static str)] {if kind=="invoice" {INVOICE_FIELDS}else{CONTRACT_FIELDS}}
-fn label_kind(kind:&str)->&'static str {match kind {"invoice"=>"Счёт","contract"=>"Договор","supplement"=>"Дополнительное соглашение","specification"=>"Спецификация",_=>"Документ"}}
+fn crm_kind(kind:&str)->bool {kind=="invoice"||is_contract(kind)}
+fn other_kind(kind:&str)->bool {matches!(kind,"act"|"upd"|"vat_invoice"|"other")}
+fn label_kind(kind:&str)->&'static str {match kind {"invoice"=>"Счёт","contract"=>"Договор","supplement"=>"Дополнительное соглашение","specification"=>"Спецификация","act"=>"Акт","upd"=>"УПД","vat_invoice"=>"Счёт-фактура","other"=>"Прочий документ",_=>"Документ"}}
 
 #[derive(Clone)]
 struct App {
@@ -188,7 +190,7 @@ async fn cabinet_page(a:&App,q:&HashMap<String,String>,h:&HeaderMap)->R<Html<Str
         review_trace("REVIEW_OPEN",&r.request_id,0);
         return Ok(edit_page(a,&r,session));
     }
-    let rows:Vec<ListRow>=sqlx::query_as("SELECT id,job_id,reason,state,filename,title_suffix FROM reviews ORDER BY (state='OPEN') DESC,created_at DESC LIMIT 200").fetch_all(&a.db).await.map_err(db_err)?;
+    let rows:Vec<ListRow>=sqlx::query_as("SELECT id,job_id,reason,state,filename,title_suffix FROM reviews ORDER BY (state IN ('OPEN','RECLASSIFY_PENDING')) DESC,created_at DESC LIMIT 200").fetch_all(&a.db).await.map_err(db_err)?;
     let mut html=format!("<h1>СБИС — ручная проверка</h1><h2>Общая очередь проверки</h2><p>Пользователь №{}. Последние 200 заданий.</p>",uid);
     if a.app_code.get().is_none(){html.push_str("<p class=\"note\">Вход выполнен. Регистрация ссылок для уведомлений ещё не подтверждена. Обновите список через несколько секунд; при ошибке обратитесь к администратору.</p>");}
     if rows.is_empty(){html.push_str("<p>Нет документов для проверки.</p>")}
@@ -198,25 +200,59 @@ async fn cabinet_page(a:&App,q:&HashMap<String,String>,h:&HeaderMap)->R<Html<Str
 #[derive(sqlx::FromRow)]
 struct ListRow {id:Uuid,job_id:String,reason:String,state:String,filename:String,title_suffix:String}
 #[derive(sqlx::FromRow)]
-struct Review {id:Uuid,job_id:String,request_id:String,source_revision:i64,document_type:String,original_sha256:String,reason:String,filename:String,title_suffix:String,initial_fields:Value,corrected_fields:Option<Value>,state:String,version:i64}
-async fn load_owned(a:&App,id:Uuid,uid:i64)->R<Review>{require_reviewer(a,uid)?;sqlx::query_as("SELECT id,job_id,request_id,source_revision,document_type,original_sha256,reason,filename,title_suffix,initial_fields,corrected_fields,state,version FROM reviews WHERE id=$1").bind(id).fetch_optional(&a.db).await.map_err(db_err)?.ok_or_else(missing)}
+struct Review {id:Uuid,job_id:String,request_id:String,source_revision:i64,document_type:String,effective_type:String,reclass_error:Option<String>,original_sha256:String,reason:String,filename:String,title_suffix:String,initial_fields:Value,corrected_fields:Option<Value>,state:String,version:i64}
+async fn load_owned(a:&App,id:Uuid,uid:i64)->R<Review>{require_reviewer(a,uid)?;sqlx::query_as("SELECT id,job_id,request_id,source_revision,document_type,COALESCE(selected_type,document_type) AS effective_type,reclass_error,original_sha256,reason,filename,title_suffix,initial_fields,corrected_fields,state,version FROM reviews WHERE id=$1").bind(id).fetch_optional(&a.db).await.map_err(db_err)?.ok_or_else(missing)}
 async fn make_session(a:&App,uid:i64)->R<String>{
     let t=format!("{}{}",Uuid::new_v4().simple(),Uuid::new_v4().simple());
     sqlx::query("INSERT INTO sessions(token_hash,user_id,expires_at) VALUES($1,$2,now()+interval '15 minutes')").bind(digest(t.as_bytes())).bind(uid).execute(&a.db).await.map_err(db_err)?;Ok(t)
 }
 async fn session_user(a:&App,t:&str)->R<i64>{if t.len()!=64{return Err(denied())} let uid:i64=sqlx::query_scalar("SELECT user_id FROM sessions WHERE token_hash=$1 AND expires_at>now()").bind(digest(t.as_bytes())).fetch_optional(&a.db).await.map_err(db_err)?.ok_or_else(denied)?;require_reviewer(a,uid)?;Ok(uid)}
-fn page(title:&str,body:&str)->Html<String>{Html(format!(r#"<!doctype html><html lang="ru"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>{}</title><style>body{{margin:20px auto;padding:0 20px;max-width:1100px;background:#f3f6fa;font:15px system-ui;color:#17283b}}h1{{font-size:24px}}section,form.card{{background:white;border:1px solid #d7dfe9;border-radius:12px;padding:18px;margin:12px 0}}.fields{{display:grid;grid-template-columns:repeat(auto-fit,minmax(280px,1fr));gap:14px}}label{{display:block;font-size:13px;font-weight:600}}input,textarea{{display:block;width:100%;box-sizing:border-box;padding:9px;margin-top:5px;border:1px solid #bbc6d4;border-radius:6px;font:inherit}}button,a.btn{{display:inline-block;background:#1765a6;color:white;border:0;border-radius:7px;padding:10px 16px;font:inherit;cursor:pointer;text-decoration:none}}small{{overflow-wrap:anywhere;color:#556}}.note{{border-left:4px solid #d39130;background:#fff8e9;padding:12px}}a{{color:#1765a6}}pre{{white-space:pre-wrap;overflow-wrap:anywhere}}</style></head><body>{}</body></html>"#,esc(title),body))}
+fn page(title:&str,body:&str)->Html<String>{Html(format!(r#"<!doctype html><html lang="ru"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>{}</title><style>body{{margin:20px auto;padding:0 20px;max-width:1100px;background:#f3f6fa;font:15px system-ui;color:#17283b}}h1{{font-size:24px}}section,form.card{{background:white;border:1px solid #d7dfe9;border-radius:12px;padding:18px;margin:12px 0}}.fields{{display:grid;grid-template-columns:repeat(auto-fit,minmax(280px,1fr));gap:14px}}label{{display:block;font-size:13px;font-weight:600}}input,textarea,select{{display:block;width:100%;box-sizing:border-box;padding:9px;margin-top:5px;border:1px solid #bbc6d4;border-radius:6px;font:inherit}}button,a.btn{{display:inline-block;background:#1765a6;color:white;border:0;border-radius:7px;padding:10px 16px;font:inherit;cursor:pointer;text-decoration:none}}small{{overflow-wrap:anywhere;color:#556}}.note{{border-left:4px solid #d39130;background:#fff8e9;padding:12px}}a{{color:#1765a6}}pre{{white-space:pre-wrap;overflow-wrap:anywhere}}</style></head><body>{}</body></html>"#,esc(title),body))}
 fn edit_page(a:&App,r:&Review,s:&str)->Html<String>{
-    let mut b=format!("<h1>{}</h1><small>{}</small><p>Статус: <b>{}</b></p><p class=\"note\">{}</p><form method=\"post\" target=\"_blank\" action=\"{}document/{}\"><input type=\"hidden\" name=\"session\" value=\"{}\"><button>Открыть / скачать оригинал</button></form>",esc(&format!("{} {}",r.filename,r.title_suffix)),esc(&r.job_id),esc(&r.state),esc(&r.reason),esc(&a.base),r.id,esc(s));
-    if r.state!="OPEN" {b.push_str(&format!("<section>Исправления уже переданы на проверку.<pre>{}</pre></section>",esc(&r.corrected_fields.as_ref().unwrap_or(&r.initial_fields).to_string())));return page(label_kind(&r.document_type),&b)}
-    b.push_str(&format!("<form class=\"card\" method=\"post\" action=\"{}submit/{}\"><input type=\"hidden\" name=\"session\" value=\"{}\"><input type=\"hidden\" name=\"version\" value=\"{}\"><div class=\"fields\">",esc(&a.base),r.id,esc(s),r.version));
-    if is_contract(&r.document_type) {
-        b.push_str("<label>Тип документа<select name=\"document_type\">");
-        for kind in ["contract","supplement","specification"] { b.push_str(&format!("<option value=\"{}\" {}>{}</option>",kind,if kind==r.document_type.as_str(){"selected"}else{""},label_kind(kind))); }
-        b.push_str("</select></label>");
+    let mut b=format!(r#"<h1>{}</h1><small>{}</small><p>Статус: <b>{}</b> · Тип: {}</p><p class="note">Первоначальная причина проверки: {}</p><form method="post" target="_blank" action="{}document/{}"><input type="hidden" name="session" value="{}"><button name="mode" value="preview">Открыть оригинал</button> <button name="mode" value="download">Скачать оригинал</button></form>"#,esc(&format!("{} {}",r.filename,r.title_suffix)),esc(&r.job_id),esc(&r.state),esc(label_kind(&r.effective_type)),esc(&r.reason),esc(&a.base),r.id,esc(s));
+    if r.state=="RECLASSIFY_PENDING"{
+        b.push_str(&format!(r#"<section>Запрошено распознавание выбранного типа. Дождитесь ответа Lisp. <a href="{}cabinet?review_id={}">Обновить форму</a></section>"#,esc(&a.base),r.id));
+        return page("Повторное распознавание",&b)
     }
-    for (key,label) in field_list(&r.document_type) {let val=scalar(&r.initial_fields[*key]);b.push_str(&format!("<label>{}<input name=\"{}\" value=\"{}\" maxlength=\"4000\"></label>",esc(label),key,esc(&val)))}
-    b.push_str("</div><p><label>Комментарий к проверке<textarea name=\"comment\" required maxlength=\"2000\" rows=\"3\"></textarea></label></p><p>Сохранение не создаёт и не изменяет карточку CRM. Исправленные данные передаются на повторную валидацию.</p><button name=\"decision\" value=\"CONFIRMED\">Подтвердить и передать на проверку</button> <button name=\"decision\" value=\"NOT_DOCUMENT\">Не счёт / не договор</button></form>");page(label_kind(&r.document_type),&b)
+    if r.state!="OPEN" {b.push_str(&format!("<section>Исправления уже переданы на проверку.<pre>{}</pre></section>",esc(&r.corrected_fields.as_ref().unwrap_or(&r.initial_fields).to_string())));return page(label_kind(&r.effective_type),&b)}
+    if let Some(err)=&r.reclass_error {
+        b.push_str(&format!("<p class=\"note\">{}. Проверьте оригинал и заполните недостающие поля либо повторите распознавание.</p>",esc(err)));
+    }
+    b.push_str(&format!(r#"<form class="card" method="post" action="{}reclassify/{}"><input type="hidden" name="session" value="{}"><input type="hidden" name="version" value="{}"><label>Тип документа <select name="document_type">"#,esc(&a.base),r.id,esc(s),r.version));
+    for kind in ["invoice","contract","supplement","specification","act","upd","vat_invoice","other"] {
+        b.push_str(&format!(r#"<option value="{}" {}>{}</option>"#,kind,if kind==r.effective_type.as_str(){"selected"}else{""},label_kind(kind)));
+    }
+    b.push_str(r#"</select></label><p>Для счёта или договора — распознать выбранный тип на исходном файле. Для акта, УПД или прочего — зафиксировать, что карточка счёта/договора не нужна.</p><button>Применить тип</button></form>"#);
+    b.push_str(&format!(r#"<form class="card" method="post" action="{}submit/{}"><input type="hidden" name="session" value="{}"><input type="hidden" name="version" value="{}"><div class="fields">"#,esc(&a.base),r.id,esc(s),r.version));
+    for (key,label) in field_list(&r.effective_type) {let val=scalar(&r.initial_fields[*key]);b.push_str(&format!(r#"<label>{}<input name="{}" value="{}" maxlength="4000"></label>"#,esc(label),key,esc(&val)))}
+    b.push_str(r#"</div><p><label>Комментарий к проверке<textarea name="comment" required maxlength="2000" rows="3"></textarea></label></p><p>Исправленные данные передаются на повторную валидацию.</p><button name="decision" value="CONFIRMED">Подтвердить и передать на проверку</button></form>"#);page(label_kind(&r.effective_type),&b)
+}
+async fn reclassify(State(a):State<App>,Path(id):Path<Uuid>,Form(f):Form<HashMap<String,String>>)->R<axum::response::Redirect>{
+    let started=std::time::Instant::now();
+    let uid=session_user(&a,required(&f,"session")?).await?;
+    let r=load_owned(&a,id,uid).await?;
+    let version=required(&f,"version")?.parse::<i64>().map_err(|_|bad("version_invalid"))?;
+    if r.state!="OPEN"||r.version!=version{return Err(conflict())}
+    let target=required(&f,"document_type")?;
+    if !crm_kind(target)&&!other_kind(target){return Err(bad("unknown_document_type"))}
+    // Immutable request stays intact; each change of type is versioned.
+    let new_version=version.checked_add(1).ok_or_else(conflict)?;
+    let reject=other_kind(target);
+    let event_id=if reject{format!("{}--decision",r.request_id)}else{format!("{}--reclassify-{}",r.request_id,new_version)};
+    let fields=json!({"document_type":target,"version":new_version});
+    let mut tx=a.db.begin().await.map_err(db_err)?;
+    let n=if reject{
+      sqlx::query("UPDATE reviews SET corrected_fields=$1,comment=$2,editor_user_id=$3,version=$4,state='SUBMITTED',submitted_at=now(),selected_type=($1::jsonb->>'document_type') WHERE id=$5 AND version=$6 AND state='OPEN'")
+        .bind(&fields).bind(format!("Классификация: {}",label_kind(target))).bind(uid).bind(new_version).bind(id).bind(version).execute(&mut *tx).await.map_err(db_err)?.rows_affected()
+    }else{
+      sqlx::query("UPDATE reviews SET selected_type=$1,reclass_event_id=$2,reclass_error=NULL,version=$3,state='RECLASSIFY_PENDING' WHERE id=$4 AND version=$5 AND state='OPEN'")
+        .bind(target).bind(&event_id).bind(new_version).bind(id).bind(version).execute(&mut *tx).await.map_err(db_err)?.rows_affected()
+    };
+    if n!=1{return Err(conflict())}
+    let e=wire::ReviewEvent{request_id:r.request_id.clone(),event_id,kind:(if reject{"DECISION"}else{"RECLASSIFY"}).into(),review_id:id.to_string(),job_id:r.job_id,source_revision:r.source_revision as u64,source_sha256:r.original_sha256,document_type:r.document_type,editor_user_id:uid as u64,corrected_fields_json:fields.to_string(),comment:format!("Классификация: {}",label_kind(target)),url:link(&a,id)?,decision:(if reject{"NOT_DOCUMENT"}else{"RECLASSIFY"}).into()};
+    broker::enqueue(&mut tx,&e).await.map_err(db_err)?;tx.commit().await.map_err(db_err)?;
+    review_trace("REVIEW_CLASSIFY_COMMIT",&e.event_id,started.elapsed().as_millis());
+    Ok(axum::response::Redirect::to(&format!("{}cabinet?review_id={}",a.base,id)))
 }
 fn digits(s:&str,n:usize)->bool{s.len()==n && s.bytes().all(|c|c.is_ascii_digit())}
 fn account_checksum(bik:&str,acc:&str,corr:bool)->bool{
@@ -266,12 +302,11 @@ async fn submit(State(a):State<App>,Path(id):Path<Uuid>,Form(f):Form<HashMap<Str
     if !matches!(decision,"CONFIRMED"|"NOT_DOCUMENT"){return Err(bad("decision_invalid"))}
     let mut corrected=json!({});
     if decision=="CONFIRMED" {
-    for (key,_) in field_list(&r.document_type) {let s=f.get(*key).ok_or_else(||bad("missing_field"))?.trim();if s.chars().count()>4000{return Err(bad("field_too_long"))}
+    for (key,_) in field_list(&r.effective_type) {let s=f.get(*key).ok_or_else(||bad("missing_field"))?.trim();if s.chars().count()>4000{return Err(bad("field_too_long"))}
         corrected[*key]=if *key=="amount_kopecks" {json!(s.parse::<i64>().map_err(|_|bad("amount_invalid"))?)}else if s.is_empty(){Value::Null}else{json!(s)};
     }
-    let kind=if is_contract(&r.document_type){f.get("document_type").map(String::as_str).unwrap_or(r.document_type.as_str())}else{"invoice"};
-    if is_contract(&r.document_type)&&!is_contract(kind){return Err(bad("unknown_document_type"))}
-    corrected["document_type"]=json!(kind);validate_fields(&corrected)?;
+    if !crm_kind(&r.effective_type){return Err(bad("unknown_document_type"))}
+    corrected["document_type"]=json!(&r.effective_type);validate_fields(&corrected)?;
     }
     let mut tx=a.db.begin().await.map_err(db_err)?;
     let n=sqlx::query("UPDATE reviews SET corrected_fields=$1,comment=$2,editor_user_id=$3,version=version+1,state='SUBMITTED',submitted_at=now() WHERE id=$4 AND version=$5 AND state='OPEN'")
@@ -280,15 +315,36 @@ async fn submit(State(a):State<App>,Path(id):Path<Uuid>,Form(f):Form<HashMap<Str
     broker::enqueue(&mut tx,&event).await.map_err(db_err)?;tx.commit().await.map_err(db_err)?;review_trace("REVIEW_DECISION_COMMIT",&event.request_id,started.elapsed().as_millis());
     Ok(page("Сохранено",&format!("<h1>Исправления сохранены</h1><p>Документ передан на повторную проверку. CRM не изменялась.</p><a href=\"{}\">Вернуться к списку</a>",esc(&format!("{}cabinet",a.base)))))
 }
+fn document_disposition(filename:&str,inline:bool)->String{
+    // Never allow header injection, path traversal or invalid header bytes.
+    let leaf=filename.rsplit(|c|c=='/'||c=='\\').next().unwrap_or("original");
+    let clean:String=leaf.chars().filter(|c|!c.is_control()).collect();
+    let clean=if clean.is_empty(){"original"}else{clean.as_str()};
+    let ascii:String=clean.chars().map(|c|if c.is_ascii_alphanumeric()||matches!(c,'.'|'-'|'_'|' '){c}else{'_'}).collect();
+    let mut encoded=String::new();
+    for b in clean.bytes(){if b.is_ascii_alphanumeric()||matches!(b,b'-'|b'_'|b'.'|b'~'){encoded.push(b as char)}else{encoded.push_str(&format!("%{:02X}",b));}}
+    format!("{}; filename=\"{}\"; filename*=UTF-8''{}",if inline{"inline"}else{"attachment"},ascii,encoded)
+}
 async fn document(State(a):State<App>,Path(id):Path<Uuid>,Form(f):Form<HashMap<String,String>>)->R<Response>{
+    let started=std::time::Instant::now();
     let uid=session_user(&a,required(&f,"session")?).await?;require_reviewer(&a,uid)?;
-    let (filename,bytes):(String,Vec<u8>)=sqlx::query_as("SELECT filename,original FROM reviews WHERE id=$1").bind(id).fetch_optional(&a.db).await.map_err(db_err)?.ok_or_else(missing)?;
-    let pdf=filename.to_ascii_lowercase().ends_with(".pdf");
-    // Only PDF is displayed inline. Never serve uploaded HTML or executable files.
-    let mime=if pdf{"application/pdf"}else{"application/octet-stream"};
-    let extension=if pdf{"pdf"}else { match filename.rsplit('.').next().unwrap_or("").to_ascii_lowercase().as_str(){"xlsx"=>"xlsx","xls"=>"xls","docx"=>"docx","doc"=>"doc","xml"=>"xml",_=>"bin"}};
-    let disposition=format!("{}; filename=\"original.{}\"",if pdf{"inline"}else{"attachment"},extension);
-    let mut res=Response::new(Body::from(bytes));res.headers_mut().insert(header::CONTENT_TYPE,HeaderValue::from_static(mime));res.headers_mut().insert(header::CONTENT_DISPOSITION,HeaderValue::from_str(&disposition).map_err(|_|bad("filename_invalid"))?);Ok(res)
+    let (filename,bytes,request_id,sha):(String,Vec<u8>,String,String)=sqlx::query_as("SELECT filename,original,request_id,original_sha256 FROM reviews WHERE id=$1").bind(id).fetch_optional(&a.db).await.map_err(db_err)?.ok_or_else(missing)?;
+    if digest(&bytes)!=sha{return Err(conflict())}
+    let mode=f.get("mode").map(String::as_str).unwrap_or("preview");
+    if !matches!(mode,"preview"|"download"){return Err(bad("invalid_file_mode"))}
+    let pdf=filename.to_ascii_lowercase().ends_with(".pdf")&&bytes.starts_with(b"%PDF-");
+    let inline=pdf&&mode=="preview";
+    let size=bytes.len();
+    let disposition=document_disposition(&filename,inline);
+    let mut res=Response::new(Body::from(bytes));
+    let h=res.headers_mut();
+    h.insert(header::CONTENT_TYPE,HeaderValue::from_static(if inline{"application/pdf"}else{"application/octet-stream"}));
+    h.insert(header::CONTENT_LENGTH,HeaderValue::from_str(&size.to_string()).map_err(|_|bad("file_size"))?);
+    h.insert(header::CONTENT_DISPOSITION,HeaderValue::from_str(&disposition).map_err(|_|bad("filename_invalid"))?);
+    h.insert(header::CACHE_CONTROL,HeaderValue::from_static("private, no-store"));
+    h.insert(header::X_CONTENT_TYPE_OPTIONS,HeaderValue::from_static("nosniff"));
+    review_trace(if inline{"REVIEW_FILE_PREVIEW"}else{"REVIEW_FILE_DOWNLOAD"},&request_id,started.elapsed().as_millis());
+    Ok(res)
 }
 async fn notify(a:&App,id:Uuid,uid:i64)->R<()> {
     let hook=a.webhook.as_ref().ok_or_else(remote)?;
@@ -334,11 +390,13 @@ async fn main()->anyhow::Result<()> {
     let aw=a.clone();tokio::spawn(async move{loop{if worker_once(&aw).await.is_err(){eprintln!("notification worker operation failed")}tokio::time::sleep(Duration::from_secs(30)).await;}});
     broker::start(a.clone())?;
     let router=Router::new().route("/",get(app_get).post(app_post)).route("/health",get(health)).route("/install.js",get(install_js)).route("/assets/review-index.js",get(index_js)).route("/auth/bitrix",post(auth_post)).route("/cabinet",get(cabinet))
-        .route("/submit/{id}",post(submit)).route("/document/{id}",post(document)).layer(DefaultBodyLimit::max(1024*1024))
+        .route("/submit/{id}",post(submit)).route("/reclassify/{id}",post(reclassify)).route("/document/{id}",post(document)).layer(DefaultBodyLimit::max(1024*1024))
         .layer(middleware::from_fn_with_state(a.clone(),headers)).with_state(a);
     let listener=tokio::net::TcpListener::bind("127.0.0.1:8091").await?;println!("sbis-review-service listening on 127.0.0.1:8091");axum::serve(listener,router).await?;Ok(())
 }
 #[cfg(test)]mod tests{use super::*;
+ #[test]fn file_disposition_utf8(){let h=document_disposition("65-26 ИП Дудина.pdf",false);assert!(h.starts_with("attachment;"));assert!(h.contains("filename*=UTF-8''65-26%20%D0%98%D0%9F"));assert!(h.ends_with(".pdf"));assert!(!document_disposition("../a\r\n.pdf",true).contains('\r'));}
+ #[test]fn all_kinds(){for k in ["invoice","contract","supplement","specification"]{assert!(crm_kind(k));assert!(!other_kind(k));}for k in ["act","upd","vat_invoice","other"]{assert!(other_kind(k));assert!(!crm_kind(k));}}
  #[test]fn reviewer_ids_fail_closed(){assert_eq!(parse_review_users("336, 516,336").unwrap().into_iter().collect::<Vec<_>>(),vec![336,516]);for s in ["","0","-1","336,","foo"]{assert!(parse_review_users(s).is_err());}}
     #[test]fn basic_webhook_url(){let p="relits.bitrix24.ru";let u=webhook_url("https://relits.bitrix24.ru/rest/516/CHANGE_ME",p).unwrap();assert_eq!(u.join("im.notify.json").unwrap().as_str(),"https://relits.bitrix24.ru/rest/516/CHANGE_ME/im.notify.json");for invalid in ["http://relits.bitrix24.ru/rest/516/CHANGE_ME/","https://evil.example/rest/516/CHANGE_ME/","https://relits.bitrix24.ru/rest/516/CHANGE_ME/im.notify","https://relits.bitrix24.ru/rest/516/CHANGE_ME/?a=b","https://x@relits.bitrix24.ru/rest/516/CHANGE_ME/"]{assert!(webhook_url(invalid,p).is_none());}assert!(valid_app_code("local.1234.5678"));assert!(!valid_app_code("local../x"));}
     #[test]fn basic_bank_checksum(){assert!(account_checksum("044525411","40702810606470000072",false));assert!(account_checksum("044525411","30101810145250000411",true));assert!(!account_checksum("044525411","40702810606470000073",false));}

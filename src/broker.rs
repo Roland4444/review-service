@@ -41,6 +41,29 @@ async fn receipt(a:&App,r:ReviewReceipt)->Result<bool>{
  if r.event_id==format!("{}--decision",r.request_id){sqlx::query("UPDATE reviews SET state='ACKNOWLEDGED',acknowledged_at=COALESCE(acknowledged_at,now()) WHERE id=$1 AND state='SUBMITTED'").bind(id).execute(&mut *tx).await?;}
  tx.commit().await?;review_trace("REVIEW_RECEIPT_COMMIT",&r.event_id,started.elapsed().as_millis());Ok(true)
 }
+// Idempotent update of exactly the versioned reclassification action.
+async fn reclass_result(a:&App,r:ReviewReclassifyResult,body:&[u8])->Result<bool>{
+ let started=std::time::Instant::now();
+ let Ok(id)=Uuid::parse_str(&r.review_id) else{return Ok(false)};
+ if !valid_id(&r.request_id)||!valid_id(&r.event_id)||!crm_kind(&r.target_type)||r.recognized_fields_json.len()>128*1024||r.error.chars().count()>1000{return Ok(false)}
+ let fields:Value=match serde_json::from_str::<Value>(&r.recognized_fields_json){Ok(v) if v.is_object()&&strv(&v,"document_type")==r.target_type.as_str()=>v,_=>return Ok(false)};
+ let hash=digest(body);
+ let mut tx=a.db.begin().await?;
+ let old:Option<String>=sqlx::query_scalar("SELECT payload_sha256 FROM review_reclass_results WHERE event_id=$1").bind(&r.event_id).fetch_optional(&mut *tx).await?;
+ if let Some(h)=old{return Ok(h==hash)}
+ let payload:Option<Vec<u8>>=sqlx::query_scalar("SELECT payload FROM review_outbox WHERE event_id=$1 AND request_id=$2").bind(&r.event_id).bind(&r.request_id).fetch_optional(&mut *tx).await?;
+ let Some(payload)=payload else{return Ok(false)};
+ let Ok(e)=ReviewEvent::decode(payload.as_slice()) else{return Ok(false)};
+ let expected:Value=serde_json::from_str(&e.corrected_fields_json)?;
+ if e.kind!="RECLASSIFY"||e.event_id!=r.event_id||e.request_id!=r.request_id||e.review_id!=r.review_id||e.source_sha256!=r.source_sha256||e.source_revision!=r.source_revision||strv(&expected,"document_type")!=r.target_type.as_str(){return Ok(false)}
+ let Some(version)=expected["version"].as_i64() else{return Ok(false)};
+ let n=sqlx::query("UPDATE reviews SET initial_fields=$1,reclass_error=NULLIF($2,''),state='OPEN',version=version+1 WHERE id=$3 AND request_id=$4 AND original_sha256=$5 AND source_revision=$6 AND reclass_event_id=$7 AND selected_type=$8 AND version=$9 AND state='RECLASSIFY_PENDING'")
+ .bind(fields).bind(&r.error).bind(id).bind(&r.request_id).bind(&r.source_sha256).bind(r.source_revision as i64).bind(&r.event_id).bind(&r.target_type).bind(version).execute(&mut *tx).await?.rows_affected();
+ if n!=1{return Ok(false)}
+ sqlx::query("INSERT INTO review_reclass_results(event_id,request_id,payload_sha256) VALUES($1,$2,$3)").bind(&r.event_id).bind(&r.request_id).bind(hash).execute(&mut *tx).await?;
+ sqlx::query("UPDATE review_outbox SET received_at=COALESCE(received_at,now()) WHERE event_id=$1").bind(&r.event_id).execute(&mut *tx).await?;
+ tx.commit().await?;review_trace("REVIEW_RECLASS_RESULT_COMMIT",&r.event_id,started.elapsed().as_millis());Ok(true)
+}
 async fn handle(a:&App,c:&Config,d:&lapin::message::Delivery)->Result<bool>{
  let started=std::time::Instant::now();
  if d.data.len()>MAX_BODY||d.properties.content_type().as_ref().map(|x|x.as_str())!=Some("application/x-protobuf")||d.properties.reply_to().as_ref().map(|x|x.as_str())!=Some(c.responses.as_str()){return Ok(false)}
@@ -48,7 +71,8 @@ async fn handle(a:&App,c:&Config,d:&lapin::message::Delivery)->Result<bool>{
  review_trace("REVIEW_DELIVERY",id,started.elapsed().as_millis());
  match d.properties.kind().as_ref().map(|x|x.as_str()){
  Some("ReviewRequest")=>match ReviewRequest::decode(d.data.as_slice()){Ok(r) if r.request_id==id=>register(a,r,&d.data).await,_=>Ok(false)},
- Some("ReviewReceipt")=>match ReviewReceipt::decode(d.data.as_slice()){Ok(r) if r.request_id==id=>receipt(a,r).await,_=>Ok(false)},_=>Ok(false)}
+ Some("ReviewReceipt")=>match ReviewReceipt::decode(d.data.as_slice()){Ok(r) if r.request_id==id=>receipt(a,r).await,_=>Ok(false)},
+ Some("ReviewReclassifyResult")=>match ReviewReclassifyResult::decode(d.data.as_slice()){Ok(r) if r.request_id==id=>reclass_result(a,r,&d.data).await,_=>Ok(false)},_=>Ok(false)}
 }
 async fn send(ch:&Channel,q:&str,event:&ReviewEvent,body:&[u8])->Result<()>{
  let started=std::time::Instant::now();let p=BasicProperties::default().with_delivery_mode(2).with_content_type("application/x-protobuf".into()).with_type("ReviewEvent".into()).with_correlation_id(event.request_id.clone().into()).with_message_id(event.event_id.clone().into());
