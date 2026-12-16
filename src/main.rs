@@ -53,6 +53,7 @@ struct App {
     install_lock: Arc<Mutex<()>>, review_users: Arc<BTreeSet<i64>>,
     live_changes: tokio::sync::broadcast::Sender<Uuid>,
     live_slots: Arc<tokio::sync::Semaphore>,
+    live_auth_slots: Arc<tokio::sync::Semaphore>,
     live_tickets: Arc<Mutex<live::Tickets>>,
 }
 #[derive(Debug)]
@@ -108,7 +109,17 @@ async fn headers(State(a):State<App>, req:axum::extract::Request,next:Next)->Res
             h.contains_key(header::ORIGIN),h.contains_key(header::COOKIE),
             h.contains_key("sec-websocket-protocol")))
     }else{None};
+    let ticket_probe=if req.uri().path()=="/live/ticket"{
+        let h=req.headers();
+        let origin=match h.get(header::ORIGIN).and_then(|v|v.to_str().ok()){
+            None=>"missing",Some("null")=>"null",Some(_)=>if live::origin_allowed(&a.base,h){"same"}else{"foreign"}
+        };
+        Some((origin,h.contains_key(header::COOKIE),h.get(header::CONTENT_TYPE).and_then(|v|v.to_str().ok()).map_or(false,|v|v.starts_with("application/json"))))
+    }else{None};
     let mut res=next.run(req).await;
+    if let Some((origin,cookie,json_body))=ticket_probe{
+        println!("[REVIEW_WS_TICKET_HTTP] status={} origin={} cookie={} json={}",res.status().as_u16(),origin,cookie,json_body);
+    }
     if let Some((upgrade,connection,origin,cookie,protocol))=ws_probe {
         println!("[REVIEW_WS_HTTP] status={} upgrade={} connection={} origin={} cookie={} protocol={}",
             res.status().as_u16(),upgrade,connection,origin,cookie,protocol);
@@ -130,7 +141,14 @@ async fn rest_raw(a:&App,method:&str,token:&str,mut params:Value)->R<Value>{
     let r=a.http.post(format!("https://{}/rest/{}.json",a.portal,method)).form(&form).send().await.map_err(|e|{eprintln!("[B24] {} transport: timeout={} connect={}",method,e.is_timeout(),e.is_connect());remote()})?;
     let status=r.status();
     let v=r.json::<Value>().await.map_err(|_|{eprintln!("[B24] {} HTTP {} invalid JSON",method,status);remote()})?;
-    if !status.is_success()||v.get("error").is_some(){eprintln!("[B24] {} HTTP {} code={}",method,status,safe_rest_code(&v));return Err(remote())}
+    if !status.is_success()||v.get("error").is_some(){
+        let code=safe_rest_code(&v);
+        eprintln!("[B24] {} HTTP {} code={}",method,status,code);
+        if method=="user.current"&&code=="expired_token"{
+            return Err(ErrApi(StatusCode::UNAUTHORIZED,"bitrix_token_expired"));
+        }
+        return Err(remote());
+    }
     Ok(v)
 }
 fn rest_result(v:Value)->R<Value>{ if v.get("error").is_some(){Err(remote())}else{v.get("result").cloned().ok_or_else(remote)} }
@@ -229,7 +247,7 @@ async fn cabinet_page(a:&App,q:&HashMap<String,String>,h:&HeaderMap)->R<Html<Str
             html.push_str("</p></section>");
         }
     }
-    html.insert_str(0,&live::markup(a,None,&revision,false));
+    html.insert_str(0,&live::markup(a,None,&revision,false,session));
     Ok(page("Общая очередь проверки",&html))
 }
 #[derive(sqlx::FromRow)]
@@ -251,7 +269,7 @@ fn page(title:&str,body:&str)->Html<String>{Html(format!(r#"<!doctype html><html
 fn edit_page(a:&App,r:&Review,s:&str)->Html<String>{
     let mut b=format!(r#"<h1>{}</h1><small>{}</small><p>Статус: <b>{}</b> · Тип: {}</p><p class="note">Первоначальная причина проверки: {}</p><form method="post" target="_blank" action="{}document/{}"><input type="hidden" name="session" value="{}"><button name="mode" value="preview">Открыть оригинал</button> <button name="mode" value="download">Скачать оригинал</button></form>"#,esc(&format!("{} {}",r.filename,r.title_suffix)),esc(&r.job_id),esc(ru::state(&r.state)),esc(label_kind(&r.effective_type)),esc(ru::reason(&r.reason)),esc(&a.base),r.id,esc(s));
     b.insert_str(0,&format!(r#"<nav style="margin-bottom:16px"><a class="btn" href="{}cabinet">← К списку документов</a></nav>"#,esc(&a.base)));
-    b.push_str(&live::markup(a,Some(r.id),&live::document_revision(r.version,&r.state),r.state=="OPEN"));
+    b.push_str(&live::markup(a,Some(r.id),&live::document_revision(r.version,&r.state),r.state=="OPEN",s));
     if ru::reason(&r.reason)==ru::UNKNOWN_REASON {
         b.push_str(&format!("<details><summary>Технические сведения об ошибке</summary><pre>{}</pre></details>",esc(&r.reason)));
     }
@@ -443,7 +461,7 @@ async fn main()->anyhow::Result<()> {
         anyhow::ensure!(valid_app_code(&code),"stored app code invalid");let _=app_code.set(code);
     }
     let (live_changes,_)=tokio::sync::broadcast::channel(256);
-    let a=App{live_changes,live_tickets:Arc::new(Mutex::new(live::Tickets::default())),live_slots:Arc::new(tokio::sync::Semaphore::new(128)),db,http:reqwest::Client::builder().redirect(reqwest::redirect::Policy::none()).timeout(Duration::from_secs(20)).build()?,portal,base,app_code,webhook,notify_enabled,review_users,install_lock:Arc::new(Mutex::new(()))};
+    let a=App{live_changes,live_tickets:Arc::new(Mutex::new(live::Tickets::default())),live_slots:Arc::new(tokio::sync::Semaphore::new(128)),live_auth_slots:Arc::new(tokio::sync::Semaphore::new(16)),db,http:reqwest::Client::builder().redirect(reqwest::redirect::Policy::none()).timeout(Duration::from_secs(20)).build()?,portal,base,app_code,webhook,notify_enabled,review_users,install_lock:Arc::new(Mutex::new(()))};
     let aw=a.clone();tokio::spawn(async move{loop{if worker_once(&aw).await.is_err(){eprintln!("notification worker operation failed")}tokio::time::sleep(Duration::from_secs(30)).await;}});
     broker::start(a.clone())?;
     let router=Router::new().route("/",get(app_get).post(app_post)).route("/health",get(health)).route("/install.js",get(install_js)).route("/assets/review-index.js",get(index_js)).route("/assets/review-live.js",get(live::script)).route("/live",get(live::upgrade)).route("/live/ticket",post(live::issue_ticket)).route("/live/session",get(live::session_status)).route("/auth/bitrix",post(auth_post)).route("/cabinet",get(cabinet))

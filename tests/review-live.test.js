@@ -3,17 +3,18 @@ const fs = require('node:fs');
 const vm = require('node:vm');
 const source = fs.readFileSync(require('node:path').join(__dirname,'../assets/review-live.js'),'utf8');
 const base='https://review.example/sbis-review/';
-const token='a'.repeat(64), token2='b'.repeat(64);
+const token='a'.repeat(64), token2='b'.repeat(64), proof='c'.repeat(64);
 const flush=()=>new Promise(r=>setImmediate(r));
 function setup(opts={}) {
   const calls=[], sockets=[], timers=new Map(), listeners={}, windowListeners={}, requests=[];
   let timerId=0;
   const status={
-    dataset:{url:base+'live?review_id=abc',revision:opts.revision||'2:RECLASSIFY_PENDING',editable:String(!!opts.editable),login:base+'?review_id=abc',ticketUrl:base+'live/ticket?review_id=abc'},
+    dataset:{url:base+'live?review_id=abc',revision:opts.revision||'2:RECLASSIFY_PENDING',editable:String(!!opts.editable),login:base+'?review_id=abc',ticketUrl:base+'live/ticket?review_id=abc',ticketProof:proof},
     textContent:'',appendChild(node){calls.push(['link',node.href,node.textContent]);}
   };
   class Socket {
-    constructor(url,protocols){this.url=url;this.protocols=Array.from(protocols);sockets.push(this);}
+    constructor(url){this.url=url;this.frames=[];sockets.push(this);}
+    send(text){this.frames.push(JSON.parse(text));}
     close(){this.closed=true;}
     open(protocol='sbis-review.v1'){this.protocol=protocol;this.onopen();}
     sendMessage(m){this.onmessage({data:JSON.stringify(m)});}
@@ -39,11 +40,14 @@ async function ready(opts){let t=setup(opts);await flush();return t;}
   assert.equal(t.requests[0].url,base+'live/ticket?review_id=abc');
   assert.equal(t.requests[0].options.method,'POST');
   assert.equal(t.requests[0].options.credentials,'same-origin');
-  assert.equal(t.requests[0].options.headers['X-SBIS-Review-Live'],'1');
+  assert.equal(t.requests[0].options.mode,'same-origin');
+  assert.equal(t.requests[0].options.referrerPolicy,'origin');
+  assert.equal(t.requests[0].options.headers['Content-Type'],'application/json');
+  assert.deepEqual(JSON.parse(t.requests[0].options.body),{proof});
   assert.equal(s.url,'wss://review.example/sbis-review/live?review_id=abc');
-  assert.deepEqual(s.protocols,['sbis-review.v1','ticket.'+token]);
+  assert.equal(s.frames.length,0);
   assert.ok(!s.url.includes(token));
-  s.open();s.sendMessage({type:'snapshot',revision:'2:RECLASSIFY_PENDING'});
+  s.open();assert.deepEqual(s.frames,[{type:'authenticate',ticket:token}]);s.sendMessage({type:'snapshot',revision:'2:RECLASSIFY_PENDING'});
   assert.equal(t.calls.length,0);
   assert.match(t.status.textContent,/Канал обновлений подключён/);
   s.sendMessage({type:'heartbeat'});assert.equal(t.calls.length,0);
@@ -54,8 +58,7 @@ async function ready(opts){let t=setup(opts);await flush();return t;}
   t=await ready();s=t.sockets[0];s.disconnect();assert.match(t.status.textContent,/Upgrade не прошёл/);
   t.timer(500);await flush();
   assert.equal(t.sockets.length,2);
-  assert.deepEqual(t.sockets[1].protocols,['sbis-review.v1','ticket.'+token2]);
-  t.sockets[1].open();t.sockets[1].sendMessage({type:'snapshot',revision:'3:OPEN'});
+  t.sockets[1].open();assert.deepEqual(t.sockets[1].frames,[{type:'authenticate',ticket:token2}]);t.sockets[1].sendMessage({type:'snapshot',revision:'3:OPEN'});
   assert.deepEqual(t.calls,['reload']);
 
   // List changes and result that raced initial HTML.
@@ -85,12 +88,13 @@ async function ready(opts){let t=setup(opts);await flush();return t;}
   t.listeners.submit({target:{matches(){return true}}});assert.equal(s.closed,true);
   s.sendMessage({type:'snapshot',revision:'changed'});assert.equal(t.calls.length,0);
 
-  // Proxy accepts socket but cannot negotiate protocol.
-  t=await ready();s=t.sockets[0];s.open('');assert.ok(s.closed);assert.match(t.status.textContent,/не согласовал протокол/);
+  // Proxy accepts socket without any subprotocol: authentication still sent.
+  t=await ready();s=t.sockets[0];s.open('');assert.deepEqual(s.frames,[{type:'authenticate',ticket:token}]);
+  t.timer(12000);assert.ok(s.closed);assert.match(t.status.textContent,/авторизации/);
 
   // Handshake and heartbeat timeouts are separate.
   t=await ready();s=t.sockets[0];t.timer(10000);assert.ok(s.closed);assert.match(t.status.textContent,/Upgrade/);
-  t=await ready();s=t.sockets[0];s.open();t.timer(45000);assert.ok(s.closed);
+  t=await ready();s=t.sockets[0];s.open();s.sendMessage({type:'snapshot',revision:'2:RECLASSIFY_PENDING'});t.timer(45000);assert.ok(s.closed);
 
   // HTTP ticket failure never starts an unauthorized socket.
   t=await ready({ticketStatus:502});assert.equal(t.sockets.length,0);assert.match(t.status.textContent,/HTTP 502/);

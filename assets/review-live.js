@@ -84,25 +84,35 @@
       retry('Сервер не выдал билет WebSocket за 10 секунд.');
     }, 10000);
     try {
-      // The authenticated HTTPS POST carries the normal iframe cookie.
-      // The returned single-use ticket travels only in the WS subprotocol
-      // header; the WS upgrade itself does not rely on third-party cookies.
+      // Authenticated HTTPS POST uses cookie + proof rendered in the cabinet.
+      // The single-use ticket is sent in the first WebSocket frame, not in
+      // the URL or in proxy-dependent subprotocol headers.
       var wsUrl = validUrl(status.dataset.url);
       var ticketUrl = validUrl(status.dataset.ticketUrl);
+      if (!/^[a-f0-9]{64}$/.test(status.dataset.ticketProof || '')) throw Error('страница требует обновления');
       var response = await fetch(ticketUrl.href, {
         method: 'POST', credentials: 'same-origin', cache: 'no-store',
-        redirect: 'error', headers: {'X-SBIS-Review-Live': '1', 'Accept': 'application/json'},
-        signal: request.signal
+        mode: 'same-origin', referrerPolicy: 'origin', redirect: 'error',
+        headers: {'Content-Type': 'application/json', 'Accept': 'application/json'},
+        body: JSON.stringify({proof: status.dataset.ticketProof}), signal: request.signal
       });
       if (stopped || pending !== request) return;
       if (response.status === 403) { sessionExpired(); return; }
+      if (response.status === 400 || response.status === 422) {
+        var problem;
+        try { problem = await response.json(); } catch (_) {}
+        if (stopped || pending !== request) return;
+        stop();
+        note('WebSocket: ' + (problem && problem.message ? problem.message : 'HTTP ' + response.status + '. Обновите страницу.'));
+        return;
+      }
       if (!response.ok) throw Error('HTTP ' + response.status);
       var data = await response.json();
       if (stopped || pending !== request) return;
       if (!data || !/^[a-f0-9]{64}$/.test(data.ticket || '')) throw Error('неверный ответ сервера');
       clearTimeout(timeout);
       wsUrl.protocol = 'wss:';
-      var current = new WebSocket(wsUrl.href, ['sbis-review.v1', 'ticket.' + data.ticket]);
+      var current = new WebSocket(wsUrl.href);
       socket = current;
       pending = null;
       var opened = false;
@@ -111,13 +121,10 @@
       current.onopen = function () {
         if (stopped || current !== socket) return;
         opened = true;
-        if (current.protocol !== 'sbis-review.v1') {
-          socket = null; current.close();
-          retry('WebSocket не согласовал протокол.');
-          return;
-        }
-        note('WebSocket подключён. Получаем состояние…');
-        socketTimeout(current, 45000, 'Нет сообщений от WebSocket.');
+        try { current.send(JSON.stringify({type:'authenticate',ticket:data.ticket})); }
+        catch (_) { socket = null; current.close(); retry('Не удалось передать билет WebSocket.'); return; }
+        note('WebSocket открыт. Проверяем сессию…');
+        socketTimeout(current, 12000, 'Нет подтверждения авторизации WebSocket.');
       };
       current.onmessage = function (e) {
         if (stopped || current !== socket || !opened) return;

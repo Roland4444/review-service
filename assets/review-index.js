@@ -2,7 +2,7 @@
   'use strict';
   var status = document.getElementById('status');
   var help = document.getElementById('help');
-  var stopped = false, started = false, finished = false, timer;
+  var stopped = false, started = false, finished = false, refreshedOnce = false, timer;
   function fail(message) {
     if (stopped) return;
     stopped = true;
@@ -16,6 +16,23 @@
     timer = setTimeout(function () { fail('Тайм-аут: ' + label); }, 30000);
   }
   function valid(auth) { return auth && auth.access_token && auth.domain; }
+  function refreshAndLogin() {
+    if (stopped) return;
+    if (refreshedOnce || typeof BX24.refreshAuth !== 'function') { fail('Не удалось обновить токен Битрикс24. Переоткройте приложение.'); return; }
+    refreshedOnce = true;
+    step('Обновление авторизации Bitrix24…');
+    try {
+      BX24.refreshAuth(function (refreshed) {
+        if (stopped) return;
+        try {
+          var auth = valid(refreshed) ? refreshed : BX24.getAuth();
+          if (!valid(auth)) { fail('Bitrix24 не передал данные авторизации после обновления.'); return; }
+          started = false;
+          login(auth);
+        } catch (_) { fail('Не удалось получить обновлённый токен.'); }
+      });
+    } catch (_) { fail('Не удалось обновить токен Битрикс24.'); }
+  }
   function login(auth) {
     if (stopped || started) return;
     if (!valid(auth)) { fail('Bitrix24 не передал данные авторизации.'); return; }
@@ -25,11 +42,21 @@
       method: 'POST', credentials: 'same-origin',
       headers: {'Content-Type': 'application/json'},
       body: JSON.stringify({domain: auth.domain, access_token: auth.access_token})
-    }).then(function (response) {
-      if (!response.ok) throw new Error('HTTP ' + response.status);
+    }).then(async function (response) {
+      if (!response.ok) {
+        if (response.status === 401) {
+          var error;
+          try { error = await response.json(); } catch (_) {}
+          if (error && error.error === 'bitrix_token_expired') {
+            refreshAndLogin();
+            return null;
+          }
+        }
+        throw new Error('HTTP ' + response.status);
+      }
       return response.json();
     }).then(function (data) {
-      if (stopped) return;
+      if (stopped || data === null) return;
       if (!data.ok) throw new Error('Сервер не подтвердил вход');
       var target = '/sbis-review/cabinet';
       var direct;
@@ -64,13 +91,7 @@
         finish();
         var auth = BX24.getAuth();
         if (valid(auth)) { login(auth); return; }
-        if (typeof BX24.refreshAuth !== 'function') { fail('Bitrix24 не передал токен.'); return; }
-        step('Обновление авторизации Bitrix24…');
-        BX24.refreshAuth(function (refreshed) {
-          if (stopped) return;
-          try { login(valid(refreshed) ? refreshed : BX24.getAuth()); }
-          catch (_) { fail('Не удалось получить обновлённый токен.'); }
-        });
+        refreshAndLogin();
       } catch (_) { fail('Ошибка получения авторизации Bitrix24.'); }
     });
   } catch (_) { fail('Ошибка инициализации SDK Bitrix24.'); }

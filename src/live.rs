@@ -26,10 +26,15 @@ pub fn list_revision(rows: &[ListRow]) -> String {
     format!("{:x}", sha.finalize())
 }
 
-pub fn markup(a: &App, id: Option<Uuid>, revision: &str, editable: bool) -> String {
-    let path = id.map(|id| format!("?review_id={id}")).unwrap_or_default();
-    format!(r#"<p id="review-live" role="status" aria-live="polite" data-url="{}live{}" data-revision="{}" data-editable="{}" data-login="{}{}" data-ticket-url="{}live/ticket{}" style="font-size:13px;color:#526174">Подключаем обновления…</p><script defer src="{}assets/review-live.js"></script>"#,
-        esc(&a.base),esc(&path),esc(revision),editable,esc(&a.base),esc(&path),esc(&a.base),esc(&a.base),esc(&path))
+pub fn markup(a: &App, id: Option<Uuid>, revision: &str, editable: bool, session:&str) -> String {
+    markup_for_base(&a.base,id,revision,editable,&ticket_proof(session,id))
+}
+fn markup_for_base(base: &str, id: Option<Uuid>, revision: &str, editable: bool, proof:&str) -> String {
+    let path= id.map(|id| format!("?review_id={id}")).unwrap_or_default();
+    // Named arguments avoid accidentally appending the document query to the
+    // asset URL. The script is independent of the selected document.
+    format!(r#"<p id="review-live" role="status" aria-live="polite" data-url="{base}live{query}" data-revision="{revision}" data-editable="{editable}" data-login="{base}{query}" data-ticket-url="{base}live/ticket{query}" data-ticket-proof="{proof}" style="font-size:13px;color:#526174">Подключаем обновления…</p><script defer src="{base}assets/review-live.js"></script>"#,
+        base=esc(base),query=esc(&path),revision=esc(revision),editable=editable,proof=esc(proof))
 }
 
 pub async fn script() -> Response {
@@ -40,16 +45,28 @@ pub async fn script() -> Response {
 #[derive(serde::Deserialize)]
 pub struct LiveQuery { review_id: Option<Uuid> }
 
-fn valid_origin(base: &str, h: &HeaderMap) -> bool {
-    let Ok(url) = reqwest::Url::parse(base) else { return false };
-    let expected = url.origin().ascii_serialization();
-    let all = h.get_all(header::ORIGIN);
-    let mut origins = all.iter();
-    let first = origins.next().and_then(|v| v.to_str().ok());
-    first == Some(expected.as_str()) && origins.next().is_none()
+// A proxy/privacy setting may suppress Origin or send null. That is not
+// authorization: both operations still require a session-bound secret.
+// Reject any explicitly foreign or duplicate Origin.
+pub(super) fn origin_allowed(base:&str,h:&HeaderMap)->bool{
+    let Ok(url)=reqwest::Url::parse(base) else{return false};
+    let expected=url.origin().ascii_serialization();
+    let all=h.get_all(header::ORIGIN);
+    let mut origins=all.iter();
+    (match origins.next(){
+        None=>true,
+        Some(v)=>matches!(v.to_str(),Ok("null"))||v.to_str().ok()==Some(expected.as_str()),
+    })&&origins.next().is_none()
 }
-
-const WS_PROTOCOL: &str = "sbis-review.v1";
+fn ticket_proof(session:&str,id:Option<Uuid>)->String{
+    // Do not embed the raw session or the database session hash here.
+    digest(format!("sbis-review-live-v2\0{session}\0{}",trace_id(id)).as_bytes())
+}
+fn proof_matches(session:&str,id:Option<Uuid>,proof:&str)->bool{
+    let expected=ticket_proof(session,id);
+    if proof.len()!=expected.len(){return false;}
+    proof.bytes().zip(expected.bytes()).fold(0u8,|d,(a,b)|d|(a^b))==0
+}
 const TICKET_TTL: Duration = Duration::from_secs(30);
 const MAX_TICKETS: usize = 1024;
 
@@ -76,24 +93,13 @@ impl Tickets {
 fn valid_ticket_token(s:&str)->bool{
     s.len()==64&&s.bytes().all(|b|b.is_ascii_digit()||matches!(b,b'a'..=b'f'))
 }
-// The browser offers two subprotocols: a fixed application protocol AND
-// a single-use ticket. Only the fixed protocol is echoed in the response.
-fn offered_ticket(h:&HeaderMap)->Option<String>{
-    let mut fixed=false;
-    let mut ticket=None;
-    let all=h.get_all("sec-websocket-protocol");
-    for value in all.iter(){
-        for value in value.to_str().ok()?.split(',').map(str::trim){
-            if value==WS_PROTOCOL{
-                if fixed{return None;}
-                fixed=true;
-            }else if let Some(token)=value.strip_prefix("ticket."){
-                if ticket.is_some()||!valid_ticket_token(token){return None;}
-                ticket=Some(token.to_owned());
-            }else{return None;}
-        }
-    }
-    if fixed{ticket}else{None}
+#[derive(serde::Deserialize)]
+pub struct TicketProof{proof:String}
+#[derive(serde::Deserialize)]
+struct SocketAuth{#[serde(rename="type")] kind:String,ticket:String}
+fn socket_ticket(text:&str)->Option<String>{
+    let auth:SocketAuth=serde_json::from_str(text).ok()?;
+    (auth.kind=="authenticate"&&valid_ticket_token(&auth.ticket)).then_some(auth.ticket)
 }
 fn trace_id(id:Option<Uuid>)->String{id.map(|v|v.to_string()).unwrap_or_else(||"cabinet".into())}
 fn reject(id:Option<Uuid>,reason:&str)->ErrApi{
@@ -108,16 +114,16 @@ async fn require_document(a:&App,id:Option<Uuid>)->R<()>{
     }
     Ok(())
 }
-// HTTP POST from an authenticated cabinet. Cookie is used here, not on
-// WebSocket Upgrade (partitioned cookies in third-party iframes may differ).
-// Exact Origin + custom header prevent cross-site issuance. No URL secrets.
-pub async fn issue_ticket(State(a):State<App>,Query(q):Query<LiveQuery>,h:HeaderMap)->R<Json<Value>>{
-    if !valid_origin(&a.base,&h)||h.get("x-sbis-review-live").and_then(|v|v.to_str().ok())!=Some("1"){
-        let _=reject(q.review_id,"ticket_origin_or_header");
-        return Err(bad("live_origin_invalid"));
-    }
+// The proof is rendered only inside an authenticated, non-cacheable cabinet
+// page. Both proof and HttpOnly cookie are mandatory. Never log either.
+// JSON POST (no CORS) does not depend on proprietary headers or Referer.
+pub async fn issue_ticket(State(a):State<App>,Query(q):Query<LiveQuery>,h:HeaderMap,Json(body):Json<TicketProof>)->R<Json<Value>>{
+    if !origin_allowed(&a.base,&h){let _=reject(q.review_id,"ticket_foreign_origin");return Err(bad("live_origin_invalid"));}
     let session=review_cookie(&h).map_err(|_|reject(q.review_id,"ticket_cookie_missing"))?;
     session_user(&a,session).await.map_err(|e|if e.0==StatusCode::FORBIDDEN{reject(q.review_id,"ticket_session_invalid")}else{e})?;
+    if !proof_matches(session,q.review_id,&body.proof){
+        let _=reject(q.review_id,"ticket_proof_invalid");return Err(bad("live_proof_invalid"));
+    }
     require_document(&a,q.review_id).await?;
     let token=a.live_tickets.lock().await.issue(digest(session.as_bytes()),q.review_id,std::time::Instant::now())?;
     review_trace("REVIEW_WS_TICKET",&trace_id(q.review_id),0);
@@ -133,21 +139,57 @@ pub async fn session_status(State(a):State<App>,h:HeaderMap)->R<StatusCode>{
 pub async fn upgrade(
     State(a):State<App>,Query(q):Query<LiveQuery>,h:HeaderMap,ws:WebSocketUpgrade,
 )->R<Response>{
-    if !valid_origin(&a.base,&h){return Err(reject(q.review_id,"upgrade_origin"));}
-    let token=offered_ticket(&h).ok_or_else(||reject(q.review_id,"missing_or_invalid_subprotocol"))?;
-    let ticket=a.live_tickets.lock().await.take(&token,q.review_id,std::time::Instant::now())
-        .ok_or_else(||reject(q.review_id,"ticket_expired_used_or_wrong_document"))?;
-    session_user_hash(&a,&ticket.session_hash).await.map_err(|e|if e.0==StatusCode::FORBIDDEN{reject(q.review_id,"upgrade_session_invalid")}else{e})?;
-    require_document(&a,q.review_id).await?;
-    let permit=a.live_slots.clone().try_acquire_owned()
+    if !origin_allowed(&a.base,&h){return Err(reject(q.review_id,"upgrade_foreign_origin"));}
+    // An unauthenticated socket cannot read document state or issue commands.
+    // Separate, bounded handshake capacity and a short first-message timeout.
+    let auth_permit=a.live_auth_slots.clone().try_acquire_owned()
         .map_err(|_|ErrApi(StatusCode::SERVICE_UNAVAILABLE,"live_capacity"))?;
-    let events=a.live_changes.subscribe();
-    Ok(ws.protocols([WS_PROTOCOL]).max_message_size(1024).max_frame_size(1024)
-        .on_upgrade(move|socket|async move{
-            let _permit=permit;
+    Ok(ws.max_message_size(1024).max_frame_size(1024)
+        .on_upgrade(move|mut socket|async move{
             review_trace("REVIEW_WS_UPGRADED",&trace_id(q.review_id),0);
-            stream(socket,a,ticket.session_hash,q.review_id,events).await;
+            let session=match tokio::time::timeout(Duration::from_secs(8),authenticate_socket(&mut socket,&a,q.review_id)).await{
+                Ok(Ok(session))=>session,
+                Ok(Err(e))=>{
+                    if e.1=="session_expired"{
+                        let _=send(&mut socket,json!({"type":"session_expired"})).await;
+                        close_socket(&mut socket,4001,"session expired").await;
+                    }else{close_socket(&mut socket,4003,"authentication failed").await;}
+                    return;
+                }
+                Err(_)=>{let _=reject(q.review_id,"socket_auth_timeout");close_socket(&mut socket,4003,"authentication timeout").await;return;}
+            };
+            let permit=match a.live_slots.clone().try_acquire_owned(){
+                Ok(p)=>p,
+                Err(_)=>{close_socket(&mut socket,1013,"capacity").await;return;}
+            };
+            drop(auth_permit);
+            let _permit=permit;
+            let events=a.live_changes.subscribe();
+            review_trace("REVIEW_WS_AUTHENTICATED",&trace_id(q.review_id),0);
+            stream(socket,a,session,q.review_id,events).await;
         }))
+}
+
+async fn close_socket(socket:&mut WebSocket,code:u16,reason:&'static str){
+    let _=tokio::time::timeout(Duration::from_secs(1),socket.send(Message::Close(Some(
+        CloseFrame{code,reason:reason.into()}
+    )))).await;
+}
+async fn authenticate_socket(socket:&mut WebSocket,a:&App,id:Option<Uuid>)->R<String>{
+    let token=match socket.recv().await{
+        Some(Ok(Message::Text(text)))=>socket_ticket(text.as_str()),
+        _=>None,
+    }.ok_or_else(||reject(id,"socket_auth_frame_invalid"))?;
+    let ticket=a.live_tickets.lock().await.take(&token,id,std::time::Instant::now())
+        .ok_or_else(||reject(id,"ticket_expired_used_or_wrong_document"))?;
+    session_user_hash(a,&ticket.session_hash).await.map_err(|e|{
+        if e.0==StatusCode::FORBIDDEN{
+            let _=reject(id,"socket_session_expired");
+            ErrApi(StatusCode::UNAUTHORIZED,"session_expired")
+        }else{e}
+    })?;
+    require_document(a,id).await?;
+    Ok(ticket.session_hash)
 }
 
 async fn revision(a: &App, id: Option<Uuid>) -> R<String> {
@@ -224,18 +266,44 @@ async fn stream(mut socket: WebSocket, a: App, session: String, id: Option<Uuid>
 mod tests {
     use super::*;
     #[test]
-    fn exact_origin_required() {
+    fn markup_urls_are_correct_for_list_and_document() {
+        let base="https://review.example/sbis-review/";
+        let list=markup_for_base(base,None,"hash",false,"test-proof");
+        assert!(list.contains(&format!("data-url=\"{base}live\"")));
+        assert!(list.contains(&format!("data-ticket-url=\"{base}live/ticket\"")));
+        assert!(list.contains(&format!("data-login=\"{base}\"")));
+        assert!(list.contains(&format!("src=\"{base}assets/review-live.js\"")));
+        let id=Uuid::nil();
+        let doc=markup_for_base(base,Some(id),"2:OPEN",true,"test-proof");
+        assert!(doc.contains(&format!("data-url=\"{base}live?review_id={id}\"")));
+        assert!(doc.contains(&format!("data-ticket-url=\"{base}live/ticket?review_id={id}\"")));
+        assert!(doc.contains(&format!("data-login=\"{base}?review_id={id}\"")));
+        assert!(doc.contains(&format!("src=\"{base}assets/review-live.js\"")));
+        assert!(doc.contains("data-ticket-proof=\"test-proof\""));
+        assert!(!doc.contains(&format!("{id}assets/")));
+    }
+    #[test]
+    fn foreign_origin_rejected_but_missing_origin_can_use_session_proof(){
         let base="https://review.example/sbis-review/";
         let mut h=HeaderMap::new();
-        assert!(!valid_origin(base,&h));
-        for origin in ["null","https://relits.bitrix24.ru","http://review.example","https://review.example.evil","https://review.example/sbis-review/"] {
+        assert!(origin_allowed(base,&h));
+        h.insert(header::ORIGIN,HeaderValue::from_static("null"));
+        assert!(origin_allowed(base,&h));
+        for origin in ["https://relits.bitrix24.ru","http://review.example","https://review.example.evil","https://review.example/sbis-review/"]{
             h.insert(header::ORIGIN,HeaderValue::from_str(origin).unwrap());
-            assert!(!valid_origin(base,&h));
+            assert!(!origin_allowed(base,&h));
         }
         h.insert(header::ORIGIN,HeaderValue::from_static("https://review.example"));
-        assert!(valid_origin(base,&h));
+        assert!(origin_allowed(base,&h));
         h.append(header::ORIGIN,HeaderValue::from_static("https://evil.example"));
-        assert!(!valid_origin(base,&h));
+        assert!(!origin_allowed(base,&h));
+        let id=Some(Uuid::new_v4());let session="a".repeat(64);
+        let proof=ticket_proof(&session,id);
+        assert!(proof_matches(&session,id,&proof));
+        assert!(!proof_matches(&session,None,&proof));
+        assert!(!proof_matches("other",id,&proof));
+        assert!(!proof_matches(&session,id,""));
+        assert_ne!(proof,digest(session.as_bytes()));
     }
     #[test]
     fn ticket_single_use_bound_and_expires(){
@@ -254,16 +322,12 @@ mod tests {
         assert!(tickets.take(&token,id,now+TICKET_TTL).is_none());
     }
     #[test]
-    fn protocol_header_requires_fixed_protocol_and_exact_ticket(){
+    fn only_authenticated_first_message_is_accepted(){
         let token="a".repeat(64);
-        let mut h=HeaderMap::new();
-        assert!(offered_ticket(&h).is_none());
-        h.insert("sec-websocket-protocol",HeaderValue::from_str(&format!("{WS_PROTOCOL}, ticket.{token}")).unwrap());
-        assert_eq!(offered_ticket(&h),Some(token.clone()));
-        h.append("sec-websocket-protocol",HeaderValue::from_static("sbis-review.v1"));
-        assert!(offered_ticket(&h).is_none());
-        h.insert("sec-websocket-protocol",HeaderValue::from_static("sbis-review.v1, ticket.bad"));
-        assert!(offered_ticket(&h).is_none());
+        assert_eq!(socket_ticket(&json!({"type":"authenticate","ticket":token}).to_string()),Some(token.clone()));
+        assert!(socket_ticket(&json!({"type":"snapshot","ticket":token}).to_string()).is_none());
+        assert!(socket_ticket(r#"{"type":"authenticate","ticket":"bad"}"#).is_none());
+        assert!(socket_ticket("").is_none());
     }
     #[test]
     fn revision_includes_state_and_version() {
