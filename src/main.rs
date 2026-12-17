@@ -513,7 +513,7 @@ async fn worker_once(a:&App)->R<()> {
         else{sqlx::query("UPDATE review_notifications SET attempts=attempts+1,state=CASE WHEN attempts+1>=10 THEN 'FAILED' ELSE 'PENDING' END,next_at=now()+interval '5 minutes' WHERE review_id=$1 AND user_id=$2").bind(id).bind(uid).execute(&a.db).await.map_err(db_err)?;}
     }Ok(())
 }
-async fn health(State(a):State<App>)->R<Json<Value>>{let _:i32=sqlx::query_scalar("SELECT 1").fetch_one(&a.db).await.map_err(db_err)?;Ok(Json(json!({"status":"ok","service":"sbis-review-service","version":env!("CARGO_PKG_VERSION")})))}
+async fn health(State(a):State<App>)->R<Json<Value>>{let _:i32=sqlx::query_scalar("SELECT 1").fetch_one(&a.db).await.map_err(db_err)?;Ok(Json(json!({"status":"ok","service":"sbis-review-service","version":env!("CARGO_PKG_VERSION"),"notifications_enabled":a.notify_enabled})))}
 async fn install_js()->Response{([(header::CONTENT_TYPE,"application/javascript; charset=utf-8")],"BX24.init(function(){ BX24.installFinish(); });").into_response()}
 #[tokio::main]
 async fn main()->anyhow::Result<()> {
@@ -521,7 +521,14 @@ async fn main()->anyhow::Result<()> {
     anyhow::ensure!(portal=="relits.bitrix24.ru","unexpected portal");
     anyhow::ensure!(base=="https://idai.kenreskenres7772023777.netcraze.link/sbis-review/","unexpected base URL");
     let review_users=Arc::new(parse_review_users(&env::var("REVIEW_USER_IDS")?)?);
-    let notify_enabled=env::var("NOTIFY_ENABLED").ok().as_deref()==Some("YES");
+    let silent_setting=match env::var("NOTIFY_SILENT_MODE"){
+        Ok(value)=>Some(value),
+        Err(env::VarError::NotPresent)=>None,
+        Err(e)=>return Err(e.into()),
+    };
+    let notification_mode=notifications::Mode::from_flags(
+        env::var("NOTIFY_ENABLED").ok().as_deref()==Some("YES"),silent_setting.as_deref())?;
+    let notify_enabled=notification_mode.sends();
     let raw=env::var("B24_WEBHOOK").unwrap_or_default();
     let webhook=if raw.trim().is_empty(){None}else{Some(webhook_url(raw.trim(),&portal).ok_or_else(||anyhow::anyhow!("B24_WEBHOOK must be an HTTPS webhook base URL for the configured portal"))?)};
     anyhow::ensure!(!notify_enabled||webhook.is_some(),"B24_WEBHOOK required when notifications enabled");
@@ -533,8 +540,13 @@ async fn main()->anyhow::Result<()> {
         anyhow::ensure!(valid_app_code(&code),"stored app code invalid");let _=app_code.set(code);
     }
     let configured_ids:Vec<i64>=review_users.iter().copied().collect();
-    notifications::sync_users(&db,&configured_ids).await?;
-    println!("[REVIEW NOTIFICATIONS] roster synchronized; {} active reviewers; new reviews only",configured_ids.len());
+    // REVIEW_USER_IDS remains the authorization list, even in silent mode.
+    // Suppress delivery and reset notification activation epochs before any
+    // AMQP registration can create new jobs.
+    notifications::sync_mode(&db,&configured_ids,notification_mode).await?;
+    println!("[REVIEW NOTIFICATIONS] roster synchronized; mode={}; {} authorized reviewers; sending={}; {}",
+        notification_mode.label(),configured_ids.len(),notify_enabled,
+        if notification_mode==notifications::Mode::Silent {"no notification jobs; no backfill on exit"}else{"new reviews only"});
     let (live_changes,_)=tokio::sync::broadcast::channel(256);
     let a=App{live_changes,live_tickets:Arc::new(Mutex::new(live::Tickets::default())),live_slots:Arc::new(tokio::sync::Semaphore::new(128)),live_auth_slots:Arc::new(tokio::sync::Semaphore::new(16)),db,http:reqwest::Client::builder().redirect(reqwest::redirect::Policy::none()).timeout(Duration::from_secs(20)).build()?,portal,base,app_code,webhook,notify_enabled,review_users,install_lock:Arc::new(Mutex::new(()))};
     let aw=a.clone();tokio::spawn(async move{loop{if worker_once(&aw).await.is_err(){eprintln!("notification worker operation failed")}tokio::time::sleep(Duration::from_secs(30)).await;}});

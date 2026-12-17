@@ -232,6 +232,72 @@ pub fn start(a:App)->Result<()>{let c=Config::load()?;tokio::spawn(async move{lo
          sqlx::query("UPDATE reviews SET state='SUBMITTED' WHERE id=$1")
              .bind(after_return).execute(&pool).await?;
          assert!(notifications::pending(&pool,&[296,336]).await?.is_empty());
+
+         // Enter silent mode with a real outstanding notification. The same
+         // mode-sync function is used by main() before the broker starts.
+         let before_silence=add(&a,"before-silence").await?;
+         mark_sent(&pool,before_silence,336).await?;
+         assert_eq!(notifications::pending(&pool,&[296,336]).await?,vec![(before_silence,296)]);
+         let mode=notifications::Mode::from_flags(true,Some("YES"))?;
+         notifications::sync_mode(&pool,&[296,336],mode).await?;
+         a.notify_enabled=mode.sends();
+         let active:i64=sqlx::query_scalar("SELECT count(*) FROM review_notification_users WHERE active")
+             .fetch_one(&pool).await?;
+         assert_eq!(active,0);
+         assert!(notifications::pending(&pool,&[296,336]).await?.is_empty());
+
+         // New and old documents remain available to employees. REGISTERED
+         // and WebSocket broadcasts still use the real registration path.
+         let mut changes=a.live_changes.subscribe();
+         let silent=add(&a,"during-silence").await?;
+         assert_eq!(changes.try_recv().unwrap(),silent);
+         assert!(load_owned(&a,historical,296).await.is_ok());
+         assert!(load_owned(&a,silent,336).await.is_ok());
+         assert!(load_owned(&a,silent,999).await.is_err());
+         let registered:i64=sqlx::query_scalar("SELECT count(*) FROM review_outbox WHERE event_id=$1")
+             .bind("during-silence--review-1--registered").fetch_one(&pool).await?;
+         assert_eq!(registered,1);
+         let silent_jobs:i64=sqlx::query_scalar("SELECT count(*) FROM review_notifications WHERE review_id=$1")
+             .bind(silent).fetch_one(&pool).await?;
+         assert_eq!(silent_jobs,0);
+         // Calling the worker in silent mode must not consume or retry jobs.
+         worker_once(&a).await.map_err(|e|anyhow::anyhow!("silent worker: {e:?}"))?;
+         let attempts:i32=sqlx::query_scalar("SELECT attempts FROM review_notifications WHERE review_id=$1 AND user_id=296")
+             .bind(before_silence).fetch_one(&pool).await?;
+         assert_eq!(attempts,0);
+
+         // Restart while silent and add a new authorized employee. No
+         // notification registration even for a newly added user.
+         let ids=[296,336,516];
+         a.review_users=Arc::new(BTreeSet::from(ids));
+         notifications::sync_mode(&pool,&ids,mode).await?;
+         assert!(load_owned(&a,silent,516).await.is_ok());
+         let silent_after_restart=add(&a,"silent-after-restart").await?;
+         let n:i64=sqlx::query_scalar("SELECT count(*) FROM review_notifications WHERE review_id=$1")
+             .bind(silent_after_restart).fetch_one(&pool).await?;
+         assert_eq!(n,0);
+
+         // Exit silent mode. The former PENDING remains in the audit table
+         // but is older than the new activation cutoff and cannot be sent.
+         let resumed=notifications::Mode::from_flags(true,Some("NO"))?;
+         notifications::sync_mode(&pool,&ids,resumed).await?;
+         a.notify_enabled=resumed.sends();
+         assert!(notifications::pending(&pool,&ids).await?.is_empty());
+         assert_eq!(silent,add(&a,"during-silence").await?); // redelivery
+         assert!(notifications::pending(&pool,&ids).await?.is_empty());
+         let resumed_doc=add(&a,"after-silence").await?;
+         assert_eq!(notifications::pending(&pool,&ids).await?,
+             vec![(resumed_doc,296),(resumed_doc,336),(resumed_doc,516)]);
+         let states:Vec<(i64,String)>=sqlx::query_as("SELECT user_id,state FROM review_notifications WHERE review_id=$1 ORDER BY user_id")
+             .bind(before_silence).fetch_all(&pool).await?;
+         assert_eq!(states,vec![(296,"PENDING".to_owned()),(336,"SENT".to_owned())]);
+         // A normal restart after leaving silence must preserve the new
+         // eligibility cutoff and should not discard legitimate new jobs.
+         let resumed_cutoff=activation(&pool,296).await?;
+         notifications::sync_mode(&pool,&ids,resumed).await?;
+         assert_eq!(resumed_cutoff,activation(&pool,296).await?);
+         assert_eq!(notifications::pending(&pool,&ids).await?,
+             vec![(resumed_doc,296),(resumed_doc,336),(resumed_doc,516)]);
          Ok(())
      }.await;
      sqlx::query("SET search_path TO public").execute(&pool).await?;

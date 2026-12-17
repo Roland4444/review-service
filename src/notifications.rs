@@ -3,6 +3,49 @@
 use sqlx::{PgPool, Postgres, Transaction};
 use uuid::Uuid;
 
+/// Silent mode is distinct from pausing the delivery worker. During silence
+/// there are no notification recipients, but cabinet access is unchanged.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Mode {
+    Enabled,
+    Paused,
+    Silent,
+}
+
+impl Mode {
+    // Missing option preserves the previous NOTIFY_ENABLED behavior.
+    // Reject a mistyped explicit option rather than silently sending messages.
+    pub fn from_flags(enabled: bool, silent: Option<&str>) -> anyhow::Result<Self> {
+        match silent.map(str::trim) {
+            Some("YES") => Ok(Self::Silent),
+            None | Some("NO") => Ok(if enabled { Self::Enabled } else { Self::Paused }),
+            Some(_) => anyhow::bail!("NOTIFY_SILENT_MODE must be YES or NO"),
+        }
+    }
+
+    pub fn sends(self) -> bool { self == Self::Enabled }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Enabled => "ENABLED",
+            Self::Paused => "PAUSED",
+            Self::Silent => "SILENT",
+        }
+    }
+
+    fn recipients<'a>(self, access_ids: &'a [i64]) -> &'a [i64] {
+        if self == Self::Silent { &[] } else { access_ids }
+    }
+}
+
+/// Run at startup, before starting the broker or delivery worker. Silent
+/// mode deactivates the notification roster durably, not the access list.
+/// On leaving silence, sync_users creates fresh activation cutoffs. Historical
+/// PENDING rows remain auditable but never become eligible again.
+pub async fn sync_mode(db: &PgPool, access_ids: &[i64], mode: Mode) -> Result<(), sqlx::Error> {
+    sync_users(db, mode.recipients(access_ids)).await
+}
+
 /// Run before the AMQP consumer or notification worker starts. Retain the
 /// original cutoff for unchanged users; reset it only on a fresh activation.
 /// On the first migration all configured users start at the migration cutoff.
@@ -49,4 +92,33 @@ pub async fn pending(db: &PgPool, ids: &[i64]) -> Result<Vec<(Uuid,i64)>, sqlx::
            AND r.created_at>=u.active_since AND n.user_id=ANY($1::bigint[])
          ORDER BY n.next_at,n.review_id,n.user_id LIMIT 20")
         .bind(ids).fetch_all(db).await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn notification_silent_mode_flags() {
+        let ids = [296, 336];
+        for enabled in [false, true] {
+            let silent = Mode::from_flags(enabled, Some("YES")).unwrap();
+            assert_eq!(silent, Mode::Silent);
+            assert!(!silent.sends());
+            assert!(silent.recipients(&ids).is_empty());
+        }
+        for (enabled, expected) in [(true, Mode::Enabled), (false, Mode::Paused)] {
+            for setting in [None, Some("NO")] {
+                let mode = Mode::from_flags(enabled, setting).unwrap();
+                assert_eq!(mode, expected);
+                assert_eq!(mode.sends(), enabled);
+                assert_eq!(mode.recipients(&ids), &ids);
+            }
+        }
+        for typo in ["", "YSE", "true", "1"] {
+            assert!(Mode::from_flags(true, Some(typo)).is_err());
+        }
+        // The helper never edits the list used for authorization.
+        assert_eq!(ids, [296, 336]);
+    }
 }
