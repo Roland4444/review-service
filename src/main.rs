@@ -23,6 +23,7 @@ const MAX_FILE: usize = 7 * 1024 * 1024;
 const INVOICE_FIELDS: &[(&str, &str)] = &[
     ("invoice_number", "Номер счёта"), ("invoice_date", "Дата счёта (ГГГГ-ММ-ДД)"),
     ("amount_kopecks", "Сумма в копейках (целое число)"), ("currency", "Валюта"),
+    ("vat_code", "НДС"),
     ("supplier_name", "Поставщик"), ("supplier_inn", "ИНН поставщика"),
     ("supplier_kpp", "КПП поставщика"), ("payer_name", "Плательщик"),
     ("payer_inn", "ИНН плательщика"), ("supplier_bank", "Название банка"),
@@ -42,6 +43,10 @@ const CONTRACT_FIELDS: &[(&str,&str)] = &[
  ("valid_from","Действует с"),("valid_to","Действует до"),("payment_terms","Условия оплаты")
 ];
 fn is_contract(kind:&str)->bool {matches!(kind,"contract"|"supplement"|"specification")}
+const VAT_OPTIONS: &[(&str,&str)] = &[("0%","0 %"),("5%","5 %"),("7%","7 %"),("10%","10 %"),("20%","20 %"),("22%","22 %"),("exempt","Без НДС")];
+fn vat_label(code:&str)->Option<&'static str>{
+    VAT_OPTIONS.iter().find(|(k,_)|*k==code).map(|(_,label)|*label)
+}
 fn field_list(kind:&str)->&'static [(&'static str,&'static str)] {if kind=="invoice" {INVOICE_FIELDS}else{CONTRACT_FIELDS}}
 fn crm_kind(kind:&str)->bool {kind=="invoice"||is_contract(kind)}
 fn other_kind(kind:&str)->bool {matches!(kind,"act"|"upd"|"vat_invoice"|"other")}
@@ -330,6 +335,7 @@ fn edit_page(a:&App,r:&Review,s:&str)->Html<String>{
                 b.push_str("<details><summary>Подтверждённые реквизиты</summary><dl>");
                 for (key,label) in field_list(&r.effective_type) {
                     let value=scalar(&fields[*key]);
+                    let value=if *key=="vat_code" {vat_label(&value).unwrap_or("Не подтверждён").to_owned()}else{value};
                     if !value.is_empty(){b.push_str(&format!("<dt>{}</dt><dd>{}</dd>",esc(label),esc(&value)));}
                 }
                 b.push_str("</dl></details>");
@@ -350,7 +356,18 @@ fn edit_page(a:&App,r:&Review,s:&str)->Html<String>{
     }
     b.push_str(r#"</select></label><p>Для счёта или договора — распознать выбранный тип на исходном файле. Для акта, УПД или прочего — зафиксировать, что карточка счёта/договора не нужна.</p><button>Применить тип</button></form>"#);
     b.push_str(&format!(r#"<form class="card" method="post" action="{}submit/{}"><input type="hidden" name="session" value="{}"><input type="hidden" name="version" value="{}"><div class="fields">"#,esc(&a.base),r.id,esc(s),r.version));
-    for (key,label) in field_list(&r.effective_type) {let val=scalar(&r.initial_fields[*key]);b.push_str(&format!(r#"<label>{}<input name="{}" value="{}" maxlength="4000"></label>"#,esc(label),key,esc(&val)))}
+    for (key,label) in field_list(&r.effective_type) {
+        let val=scalar(&r.initial_fields[*key]);
+        if *key=="vat_code" {
+            b.push_str(r#"<label>НДС<select name="vat_code"><option value="">Не выбрано</option>"#);
+            for (code,caption) in VAT_OPTIONS {
+                b.push_str(&format!(r#"<option value="{}"{}>{}</option>"#,esc(code),if val==*code{" selected"}else{""},esc(caption)));
+            }
+            b.push_str("</select></label>");
+        }else{
+            b.push_str(&format!(r#"<label>{}<input name="{}" value="{}" maxlength="4000"></label>"#,esc(label),key,esc(&val)));
+        }
+    }
     b.push_str(r#"</div><p><label>Комментарий к проверке<textarea name="comment" required maxlength="2000" rows="3"></textarea></label></p><p>Исправленные данные передаются на повторную валидацию.</p><button name="decision" value="CONFIRMED">Подтвердить и передать на проверку</button></form>"#);page(label_kind(&r.effective_type),&b)
 }
 async fn reclassify(State(a):State<App>,Path(id):Path<Uuid>,Form(f):Form<HashMap<String,String>>)->R<axum::response::Redirect>{
@@ -388,6 +405,7 @@ fn account_checksum(bik:&str,acc:&str,corr:bool)->bool{
     format!("{}{}",prefix,acc).bytes().enumerate().map(|(i,c)|u32::from(c-b'0')*[7,1,3][i%3]).sum::<u32>()%10==0
 }
 fn validate_invoice(v:&Value)->R<()> {
+    if vat_label(strv(v,"vat_code")).is_none(){return Err(bad("vat_required"))}
     if strv(v,"invoice_number").trim().is_empty(){return Err(bad("invoice_number_required"))}
     if NaiveDate::parse_from_str(strv(v,"invoice_date"),"%Y-%m-%d").is_err(){return Err(bad("invoice_date_invalid"))}
     if v["amount_kopecks"].as_i64().unwrap_or(0)<=0{return Err(bad("amount_invalid"))}
@@ -531,5 +549,11 @@ async fn main()->anyhow::Result<()> {
     #[test]fn basic_bank_checksum(){assert!(account_checksum("044525411","40702810606470000072",false));assert!(account_checksum("044525411","30101810145250000411",true));assert!(!account_checksum("044525411","40702810606470000073",false));}
     #[test]fn basic_contract(){let mut v=json!({"document_type":"contract","own_number":"D-1","own_date":"2026-12-14","our_name":"A","our_inn":"3000011270","counterparty_name":"B","counterparty_inn":"3015115916","amount_rub":null,"valid_to":null});assert!(validate_fields(&v).is_ok());v["document_type"]=json!("supplement");assert!(validate_fields(&v).is_err());v["base_number"]=json!("BASE");assert!(validate_fields(&v).is_ok());}
     #[test]fn basic_escape(){assert_eq!(esc("<\"'&>"),"&lt;&quot;&#39;&amp;&gt;");}
-    #[test]fn basic_input(){let mut v=json!({"document_type":"invoice","invoice_number":"122-АЛ","invoice_date":"2026-12-09","amount_kopecks":29934000,"currency":"RUB","supplier_inn":"3015115916","payer_inn":"3000011270","supplier_bank":"ВТБ","supplier_bik":"044525411","supplier_account":"40702810606470000072","supplier_corr_account":"30101810145250000411"});assert!(validate_fields(&v).is_ok());v["invoice_date"]=json!("2026-02-31");assert!(validate_fields(&v).is_err());}
+    #[test]fn vat_enum_choices(){
+        assert_eq!(vat_label("0%"),Some("0 %"));
+        assert_eq!(vat_label("exempt"),Some("Без НДС"));
+        for code in ["5%","7%","10%","20%","22%"]{assert!(vat_label(code).is_some());}
+        for code in ["","mixed","18%","0","Без НДС"]{assert!(vat_label(code).is_none());}
+    }
+    #[test]fn basic_input(){let mut v=json!({"document_type":"invoice","invoice_number":"122-АЛ","invoice_date":"2026-12-09","amount_kopecks":29934000,"currency":"RUB","vat_code":"22%","supplier_inn":"3015115916","payer_inn":"3000011270","supplier_bank":"ВТБ","supplier_bik":"044525411","supplier_account":"40702810606470000072","supplier_corr_account":"30101810145250000411"});assert!(validate_fields(&v).is_ok());v["invoice_date"]=json!("2026-02-31");assert!(validate_fields(&v).is_err());}
 }
