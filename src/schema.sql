@@ -82,3 +82,13 @@ ALTER TABLE reviews DROP CONSTRAINT IF EXISTS reviews_state_check;
 ALTER TABLE reviews ADD CONSTRAINT reviews_state_check CHECK (state IN
  ('OPEN','SUBMITTED','ACKNOWLEDGED','RECLASSIFY_PENDING','DUPLICATE',
   'CREATED','EXISTING','NOT_DOCUMENT','VALIDATION_FAILED','REJECTED','RECONCILE','DRY_RUN'));
+
+-- Notification activation epochs. First migration intentionally does not
+-- backfill old review documents or mark unissued notifications as sent.
+CREATE TABLE IF NOT EXISTS review_notification_users (
+ user_id bigint PRIMARY KEY CHECK(user_id>0),
+ active boolean NOT NULL DEFAULT true,
+ active_since timestamptz NOT NULL DEFAULT clock_timestamp()
+);
+CREATE INDEX IF NOT EXISTS review_notifications_pending
+ ON review_notifications(next_at,review_id,user_id) WHERE state='PENDING';

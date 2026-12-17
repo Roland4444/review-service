@@ -11,6 +11,7 @@ mod wire;
 mod live;
 mod ru;
 mod final_result;
+mod notifications;
 use chrono::NaiveDate;
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
@@ -505,8 +506,7 @@ async fn worker_once(a:&App)->R<()> {
     sqlx::query("DELETE FROM sessions WHERE expires_at<now()").execute(&a.db).await.map_err(db_err)?;
     if !a.notify_enabled || a.app_code.get().is_none(){return Ok(())}
     let ids:Vec<i64>=a.review_users.iter().copied().collect();
-    sqlx::query("INSERT INTO review_notifications(review_id,user_id) SELECT r.id,u.uid FROM reviews r CROSS JOIN unnest($1::bigint[]) AS u(uid) WHERE r.state='OPEN' AND r.notify_state='PENDING' ON CONFLICT DO NOTHING").bind(&ids).execute(&a.db).await.map_err(db_err)?;
-    let jobs:Vec<(Uuid,i64)>=sqlx::query_as("SELECT n.review_id,n.user_id FROM review_notifications n JOIN reviews r ON r.id=n.review_id WHERE n.state='PENDING' AND n.next_at<=now() AND r.state='OPEN' AND n.user_id=ANY($1) ORDER BY n.next_at LIMIT 20").bind(&ids).fetch_all(&a.db).await.map_err(db_err)?;
+    let jobs=notifications::pending(&a.db,&ids).await.map_err(db_err)?;
     for (id,uid) in jobs {
         let start=std::time::Instant::now();let ok=notify(a,id,uid).await.is_ok();review_trace(if ok{"REVIEW_NOTIFY_OK"}else{"REVIEW_NOTIFY_ERROR"},&id.to_string(),start.elapsed().as_millis());
         if ok{sqlx::query("UPDATE review_notifications SET state='SENT',attempts=attempts+1 WHERE review_id=$1 AND user_id=$2").bind(id).bind(uid).execute(&a.db).await.map_err(db_err)?;}
@@ -532,6 +532,9 @@ async fn main()->anyhow::Result<()> {
     if let Some(code)=sqlx::query_scalar::<_,String>("SELECT app_code FROM b24_app WHERE singleton=true").fetch_optional(&db).await?{
         anyhow::ensure!(valid_app_code(&code),"stored app code invalid");let _=app_code.set(code);
     }
+    let configured_ids:Vec<i64>=review_users.iter().copied().collect();
+    notifications::sync_users(&db,&configured_ids).await?;
+    println!("[REVIEW NOTIFICATIONS] roster synchronized; {} active reviewers; new reviews only",configured_ids.len());
     let (live_changes,_)=tokio::sync::broadcast::channel(256);
     let a=App{live_changes,live_tickets:Arc::new(Mutex::new(live::Tickets::default())),live_slots:Arc::new(tokio::sync::Semaphore::new(128)),live_auth_slots:Arc::new(tokio::sync::Semaphore::new(16)),db,http:reqwest::Client::builder().redirect(reqwest::redirect::Policy::none()).timeout(Duration::from_secs(20)).build()?,portal,base,app_code,webhook,notify_enabled,review_users,install_lock:Arc::new(Mutex::new(()))};
     let aw=a.clone();tokio::spawn(async move{loop{if worker_once(&aw).await.is_err(){eprintln!("notification worker operation failed")}tokio::time::sleep(Duration::from_secs(30)).await;}});

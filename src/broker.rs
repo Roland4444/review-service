@@ -26,10 +26,16 @@ async fn register(a:&App,r:ReviewRequest,body:&[u8])->Result<bool>{
  let fields:Value=match serde_json::from_str::<Value>(&r.recognized_fields_json){Ok(v) if v.is_object()=>v,_=>return Ok(false)};
  let hash=digest(body);let mut tx=a.db.begin().await?;
  let id=Uuid::new_v4();
- sqlx::query("INSERT INTO reviews(id,job_id,request_id,source_revision,document_type,request_sha256,assigned_user_id,reason,filename,original,original_sha256,initial_fields,title_suffix) VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13) ON CONFLICT DO NOTHING")
- .bind(id).bind(&r.job_id).bind(&r.request_id).bind(r.source_revision as i64).bind(&r.document_type).bind(&hash).bind(r.assigned_user_id as i64).bind(&r.reason).bind(&r.filename).bind(&r.original_document).bind(&r.source_sha256).bind(fields).bind(&r.title_suffix).execute(&mut *tx).await?;
+ let inserted=sqlx::query("INSERT INTO reviews(id,job_id,request_id,source_revision,document_type,request_sha256,assigned_user_id,reason,filename,original,original_sha256,initial_fields,title_suffix) VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13) ON CONFLICT DO NOTHING")
+ .bind(id).bind(&r.job_id).bind(&r.request_id).bind(r.source_revision as i64).bind(&r.document_type).bind(&hash).bind(r.assigned_user_id as i64).bind(&r.reason).bind(&r.filename).bind(&r.original_document).bind(&r.source_sha256).bind(fields).bind(&r.title_suffix).execute(&mut *tx).await?.rows_affected()==1;
  let old:Option<(Uuid,String)>=sqlx::query_as("SELECT id,request_sha256 FROM reviews WHERE request_id=$1").bind(&r.request_id).fetch_optional(&mut *tx).await?;
  let Some((id,old_hash))=old else{return Ok(false)};if old_hash!=hash{return Ok(false)}
+ // Preserve the registered request and recipient snapshot atomically.
+ // A RabbitMQ redelivery is not a new notification event.
+ if inserted {
+   let ids:Vec<i64>=a.review_users.iter().copied().collect();
+   notifications::enqueue_new_review(&mut tx,id,&ids).await?;
+ }
  let event=ReviewEvent{request_id:r.request_id.clone(),event_id:format!("{}--registered",r.request_id),kind:"REGISTERED".into(),review_id:id.to_string(),job_id:r.job_id,source_revision:r.source_revision,source_sha256:r.source_sha256,document_type:r.document_type,editor_user_id:0,corrected_fields_json:String::new(),comment:String::new(),url:link(a,id).map_err(|_|anyhow::anyhow!("application not installed"))?,decision:String::new()};
  enqueue(&mut tx,&event).await?;tx.commit().await?;review_trace("REVIEW_REGISTER_COMMIT",&event.request_id,started.elapsed().as_millis());live::changed(a,id);Ok(true)
 }
@@ -125,4 +131,111 @@ pub fn start(a:App)->Result<()>{let c=Config::load()?;tokio::spawn(async move{lo
  r.title_suffix="x".repeat(101);assert!(!valid_request(&r));
  r.title_suffix="[LIGHT-FOOT]".into();
  r.source_sha256="bad".into();assert!(!valid_request(&r));}
+
+ // Full registration/roster regression; only an isolated PostgreSQL schema,
+ // no Bitrix, no RabbitMQ, no network requests.
+ #[tokio::test]
+ #[ignore = "requires REVIEW_TEST_DATABASE_URL (isolated PostgreSQL test database)"]
+ async fn notification_roster_no_backfill() -> anyhow::Result<()> {
+     let dsn=env::var("REVIEW_TEST_DATABASE_URL")?;
+     let pool=PgPoolOptions::new().max_connections(1).connect(&dsn).await?;
+     let schema=format!("review_notify_test_{}",Uuid::new_v4().simple());
+     sqlx::query(&format!("CREATE SCHEMA {schema}")).execute(&pool).await?;
+     sqlx::query(&format!("SET search_path TO {schema}")).execute(&pool).await?;
+     let result: anyhow::Result<()> = async {
+         sqlx::raw_sql(include_str!("schema.sql")).execute(&pool).await?;
+         let (live_changes,_)=tokio::sync::broadcast::channel(16);
+         let code=Arc::new(OnceLock::new());
+         let _=code.set("local.test.1234".to_owned());
+         let mut a=App{
+             db:pool.clone(),http:reqwest::Client::new(),portal:"review.example".into(),
+             base:"https://review.example/".into(),app_code:code,webhook:None,
+             notify_enabled:false,install_lock:Arc::new(Mutex::new(())),
+             review_users:Arc::new(BTreeSet::from([336])),
+             live_changes,live_tickets:Arc::new(Mutex::new(live::Tickets::default())),
+             live_slots:Arc::new(tokio::sync::Semaphore::new(16)),
+             live_auth_slots:Arc::new(tokio::sync::Semaphore::new(16)),
+         };
+         // Exercise the real broker::register, not a duplicate implementation.
+         fn request(job:&str)->ReviewRequest{
+             let b=b"%PDF-test".to_vec();
+             ReviewRequest{request_id:format!("{job}--review-1"),job_id:job.into(),
+                 document_type:"invoice".into(),assigned_user_id:0,filename:"test.pdf".into(),
+                 source_sha256:digest(&b),original_document:b,recognized_fields_json:"{}".into(),
+                 reason:"test".into(),source_revision:1,title_suffix:"[NOTIFY-TEST]".into()}
+         }
+         async fn add(a:&App,job:&str)->anyhow::Result<Uuid>{
+             let r=request(job);let bytes=r.encode_to_vec();
+             assert!(register(a,r,&bytes).await?);
+             Ok(sqlx::query_scalar("SELECT id FROM reviews WHERE job_id=$1")
+                 .bind(job).fetch_one(&a.db).await?)
+         }
+         async fn activation(db:&PgPool,uid:i64)->anyhow::Result<String>{
+             Ok(sqlx::query_scalar("SELECT active_since::text FROM review_notification_users WHERE user_id=$1")
+                 .bind(uid).fetch_one(db).await?)
+         }
+         async fn mark_sent(db:&PgPool,id:Uuid,uid:i64)->anyhow::Result<()>{
+             sqlx::query("UPDATE review_notifications SET state='SENT' WHERE review_id=$1 AND user_id=$2")
+                 .bind(id).bind(uid).execute(db).await?;Ok(())
+         }
+         let historical=add(&a,"historical").await?;
+         sqlx::query("UPDATE reviews SET created_at=now()-interval '1 day' WHERE id=$1")
+             .bind(historical).execute(&pool).await?;
+         // Simulate historical pending jobs from pre-patch worker.
+         sqlx::query("INSERT INTO review_notifications(review_id,user_id) VALUES($1,336),($1,296)")
+             .bind(historical).execute(&pool).await?;
+         notifications::sync_users(&pool,&[336]).await?;
+         let initial=activation(&pool,336).await?;
+         assert!(notifications::pending(&pool,&[336]).await?.is_empty());
+         let first=add(&a,"first").await?;
+         assert_eq!(notifications::pending(&pool,&[336]).await?,vec![(first,336)]);
+         mark_sent(&pool,first,336).await?;
+
+         // Adding a person preserves the other person's cutoff and sends no
+         // old notices, even when old pending rows exist.
+         notifications::sync_users(&pool,&[296,336]).await?;
+         assert_eq!(initial,activation(&pool,336).await?);
+         a.review_users=Arc::new(BTreeSet::from([296,336]));
+         assert!(load_owned(&a,historical,296).await.is_ok()); // historical access remains
+         assert!(notifications::pending(&pool,&[296,336]).await?.is_empty());
+         assert_eq!(first,add(&a,"first").await?); // RabbitMQ redelivery
+         assert!(notifications::pending(&pool,&[296,336]).await?.is_empty());
+         let first_count:i64=sqlx::query_scalar("SELECT count(*) FROM review_notifications WHERE review_id=$1")
+             .bind(first).fetch_one(&pool).await?;
+         assert_eq!(first_count,1);
+         let second=add(&a,"second").await?;
+         assert_eq!(notifications::pending(&pool,&[296,336]).await?,vec![(second,296),(second,336)]);
+         mark_sent(&pool,second,336).await?;
+
+         // Same roster after restart preserves pending delivery, never SENT.
+         let newcomer_cutoff=activation(&pool,296).await?;
+         sqlx::raw_sql(include_str!("schema.sql")).execute(&pool).await?;
+         notifications::sync_users(&pool,&[336,296]).await?;
+         assert_eq!(newcomer_cutoff,activation(&pool,296).await?);
+         assert_eq!(notifications::pending(&pool,&[296,336]).await?,vec![(second,296)]);
+         mark_sent(&pool,second,296).await?;
+         assert!(notifications::pending(&pool,&[296,336]).await?.is_empty());
+
+         let before_removal=add(&a,"before-removal").await?;
+         mark_sent(&pool,before_removal,336).await?;
+         notifications::sync_users(&pool,&[336]).await?;
+         a.review_users=Arc::new(BTreeSet::from([336]));
+         assert!(notifications::pending(&pool,&[336]).await?.is_empty());
+         let during_absence=add(&a,"during-absence").await?;
+         mark_sent(&pool,during_absence,336).await?;
+         notifications::sync_users(&pool,&[296,336]).await?;
+         a.review_users=Arc::new(BTreeSet::from([296,336]));
+         assert_ne!(newcomer_cutoff,activation(&pool,296).await?);
+         assert!(notifications::pending(&pool,&[296,336]).await?.is_empty());
+         let after_return=add(&a,"after-return").await?;
+         assert_eq!(notifications::pending(&pool,&[296,336]).await?,vec![(after_return,296),(after_return,336)]);
+         sqlx::query("UPDATE reviews SET state='SUBMITTED' WHERE id=$1")
+             .bind(after_return).execute(&pool).await?;
+         assert!(notifications::pending(&pool,&[296,336]).await?.is_empty());
+         Ok(())
+     }.await;
+     sqlx::query("SET search_path TO public").execute(&pool).await?;
+     sqlx::query(&format!("DROP SCHEMA {schema} CASCADE")).execute(&pool).await?;
+     result
+ }
 }
