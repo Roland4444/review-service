@@ -17,7 +17,7 @@ pub async fn enqueue(tx:&mut sqlx::Transaction<'_,sqlx::Postgres>,event:&ReviewE
 fn valid_request(r:&ReviewRequest)->bool{
  let name=r.filename.to_ascii_lowercase();let b=&r.original_document;
  let magic=(name.ends_with(".pdf")&&b.starts_with(b"%PDF-"))||((name.ends_with(".xlsx")||name.ends_with(".docx"))&&b.starts_with(b"PK\x03\x04"))||((name.ends_with(".xls")||name.ends_with(".doc"))&&b.starts_with(&[0xd0,0xcf,0x11,0xe0,0xa1,0xb1,0x1a,0xe1]))||(name.ends_with(".xml")&&is_contract(&r.document_type)&&!b.is_empty());
- let allowed=if r.document_type=="invoice" {name.ends_with(".pdf")||name.ends_with(".xls")||name.ends_with(".xlsx")}else{is_contract(&r.document_type)};
+ let allowed=if r.document_type=="invoice" {name.ends_with(".pdf")||name.ends_with(".xls")||name.ends_with(".xlsx")||name.ends_with(".doc")||name.ends_with(".docx")}else{is_contract(&r.document_type)};
  allowed&&magic&&b.len()<=MAX_FILE&&valid_id(&r.job_id)&&valid_id(&r.request_id)&&r.request_id==format!("{}--review-{}",r.job_id,r.source_revision)&&r.source_revision>0&&r.source_revision<=i64::MAX as u64&&r.assigned_user_id<=i64::MAX as u64&&r.title_suffix.chars().count()<=100&&!r.title_suffix.chars().any(|c|c.is_control())&&r.filename.chars().count()<=250&&!r.reason.trim().is_empty()&&r.reason.chars().count()<=4000&&r.recognized_fields_json.len()<=128*1024&&digest(b)==r.source_sha256
 }
 async fn register(a:&App,r:ReviewRequest,body:&[u8])->Result<bool>{
@@ -238,4 +238,32 @@ pub fn start(a:App)->Result<()>{let c=Config::load()?;tokio::spawn(async move{lo
      sqlx::query(&format!("DROP SCHEMA {schema} CASCADE")).execute(&pool).await?;
      result
  }
+}
+
+#[cfg(test)]
+#[test]
+fn unified_document_review_word_original() {
+    let mut r = ReviewRequest {
+        request_id: "inv-synthetic--review-1".into(),
+        job_id: "inv-synthetic".into(),
+        document_type: "invoice".into(),
+        assigned_user_id: 1,
+        filename: "synthetic.docx".into(),
+        original_document: b"PK\x03\x04".to_vec(),
+        recognized_fields_json: "{}".into(),
+        reason: "Synthetic test".into(),
+        source_revision: 1,
+        title_suffix: "[TEST]".into(),
+        ..Default::default()
+    };
+    r.source_sha256 = digest(&r.original_document);
+    assert!(valid_request(&r));
+    r.original_document[0] = 0;
+    assert!(!valid_request(&r));
+    r.original_document = vec![0xd0,0xcf,0x11,0xe0,0xa1,0xb1,0x1a,0xe1];
+    r.filename = "synthetic.doc".into();
+    r.source_sha256 = digest(&r.original_document);
+    assert!(valid_request(&r));
+    r.filename = "synthetic.docx".into();
+    assert!(!valid_request(&r));
 }
