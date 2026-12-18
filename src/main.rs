@@ -44,7 +44,7 @@ const CONTRACT_FIELDS: &[(&str,&str)] = &[
  ("valid_from","Действует с"),("valid_to","Действует до"),("payment_terms","Условия оплаты")
 ];
 fn is_contract(kind:&str)->bool {matches!(kind,"contract"|"supplement"|"specification")}
-const VAT_OPTIONS: &[(&str,&str)] = &[("0%","0 %"),("5%","5 %"),("7%","7 %"),("10%","10 %"),("20%","20 %"),("22%","22 %"),("exempt","Без НДС")];
+const VAT_OPTIONS: &[(&str,&str)] = &[("0%","0 %"),("5%","5 %"),("7%","7 %"),("10%","10 %"),("20%","20 %"),("22%","22 %"),("exempt","Без НДС"),("mixed","Смешанный")];
 fn vat_label(code:&str)->Option<&'static str>{
     VAT_OPTIONS.iter().find(|(k,_)|*k==code).map(|(_,label)|*label)
 }
@@ -568,7 +568,8 @@ async fn main()->anyhow::Result<()> {
         assert_eq!(vat_label("0%"),Some("0 %"));
         assert_eq!(vat_label("exempt"),Some("Без НДС"));
         for code in ["5%","7%","10%","20%","22%"]{assert!(vat_label(code).is_some());}
-        for code in ["","mixed","18%","0","Без НДС"]{assert!(vat_label(code).is_none());}
+        assert_eq!(vat_label("mixed"),Some("Смешанный"));
+        for code in ["","18%","0","Без НДС"]{assert!(vat_label(code).is_none());}
     }
-    #[test]fn basic_input(){let mut v=json!({"document_type":"invoice","invoice_number":"122-АЛ","invoice_date":"2026-12-09","amount_kopecks":29934000,"currency":"RUB","vat_code":"22%","supplier_inn":"3015115916","payer_inn":"3000011270","supplier_bank":"ВТБ","supplier_bik":"044525411","supplier_account":"40702810606470000072","supplier_corr_account":"30101810145250000411"});assert!(validate_fields(&v).is_ok());v["invoice_date"]=json!("2026-02-31");assert!(validate_fields(&v).is_err());}
+    #[test]fn basic_input(){let mut v=json!({"document_type":"invoice","invoice_number":"122-АЛ","invoice_date":"2026-12-09","amount_kopecks":29934000,"currency":"RUB","vat_code":"22%","supplier_inn":"3015115916","payer_inn":"3000011270","supplier_bank":"ВТБ","supplier_bik":"044525411","supplier_account":"40702810606470000072","supplier_corr_account":"30101810145250000411"});assert!(validate_fields(&v).is_ok());v["vat_code"]=json!("mixed");assert!(validate_fields(&v).is_ok());v["invoice_date"]=json!("2026-02-31");assert!(validate_fields(&v).is_err());}
 }
