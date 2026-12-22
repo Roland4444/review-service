@@ -3,7 +3,7 @@ use super::{wire::{ReviewEvent,ReviewFinalResult}, *};
 use anyhow::Result;
 use prost::Message;
 
-fn valid_outcome(r:&ReviewFinalResult,e:&ReviewEvent)->bool {
+fn valid_outcome(r:&ReviewFinalResult,e:&ReviewEvent,targets:CrmTargets)->bool {
     if !valid_id(&r.request_id) || r.decision_event_id!=format!("{}--decision",r.request_id)
         || r.request_id!=e.request_id || r.decision_event_id!=e.event_id || e.kind!="DECISION"
         || r.review_id!=e.review_id || r.source_sha256!=e.source_sha256
@@ -22,8 +22,8 @@ fn valid_outcome(r:&ReviewFinalResult,e:&ReviewEvent)->bool {
         "CREATED"|"EXISTING"=>{
             // An invoice review may resolve to the already-existing exact-source contract.
             e.decision=="CONFIRMED" && crm_kind(selected) && has_item &&
-            (r.entity_type_id==(if selected=="invoice" {1134}else{1140})
-             || (r.status=="EXISTING" && selected=="invoice" && r.entity_type_id==1140))
+            (r.entity_type_id==(if selected=="invoice" {targets.invoice}else{targets.contract})
+             || (r.status=="EXISTING" && selected=="invoice" && r.entity_type_id==targets.contract))
         }
         "VALIDATION_FAILED"|"REJECTED"|"DRY_RUN"|"RECONCILE"=>
             e.decision=="CONFIRMED" && crm_kind(selected) && no_item,
@@ -48,7 +48,7 @@ pub async fn commit(a:&App,r:ReviewFinalResult,body:&[u8])->Result<bool>{
         .bind(&r.decision_event_id).bind(&r.request_id).fetch_optional(&mut *tx).await?;
     let Some(payload)=payload else{return Ok(false)};
     let Ok(event)=ReviewEvent::decode(payload.as_slice()) else{return Ok(false)};
-    if !valid_outcome(&r,&event){return Ok(false)}
+    if !valid_outcome(&r,&event,a.targets){return Ok(false)}
     let item=(r.item_id!=0).then_some(r.item_id as i64);
     let entity=(r.entity_type_id!=0).then_some(r.entity_type_id as i64);
     let detail=if matches!(r.status.as_str(),"CREATED"|"EXISTING"|"NOT_DOCUMENT") {""}else{r.error.as_str()};
@@ -77,27 +77,40 @@ mod tests {
         (r,e)
     }
     #[test]fn exact_source_and_real_item(){
-        let (mut r,e)=pair();assert!(valid_outcome(&r,&e));
+        let (mut r,e)=pair();assert!(valid_outcome(&r,&e,CrmTargets::test()));
+        let prod=CrmTargets::checked(1084,1078).unwrap();
+        assert!(!valid_outcome(&r,&e,prod));
+        r.entity_type_id=1078;
+        assert!(valid_outcome(&r,&e,prod));
+        assert!(!valid_outcome(&r,&e,CrmTargets::test()));
+        r.entity_type_id=1140;
         let b=r.encode_to_vec();assert_eq!(ReviewFinalResult::decode(b.as_slice()).unwrap(),r);
-        r.item_id=0;assert!(!valid_outcome(&r,&e));r.item_id=58;
-        r.entity_type_id=1078;assert!(!valid_outcome(&r,&e));r.entity_type_id=1140;
-        r.source_sha256="b".repeat(64);assert!(!valid_outcome(&r,&e));
+        r.item_id=0;assert!(!valid_outcome(&r,&e,CrmTargets::test()));r.item_id=58;
+        r.entity_type_id=1078;assert!(!valid_outcome(&r,&e,CrmTargets::test()));r.entity_type_id=1140;
+        r.source_sha256="b".repeat(64);assert!(!valid_outcome(&r,&e,CrmTargets::test()));
     }
     #[test]fn terminal_failures_do_not_claim_item(){
         let (mut r,e)=pair();r.item_id=0;r.entity_type_id=0;
         for status in ["RECONCILE","REJECTED","VALIDATION_FAILED","DRY_RUN"] {
-            r.status=status.into();assert!(valid_outcome(&r,&e));
+            r.status=status.into();assert!(valid_outcome(&r,&e,CrmTargets::test()));
         }
-        r.status="NOT_DOCUMENT".into();assert!(!valid_outcome(&r,&e));
+        r.status="NOT_DOCUMENT".into();assert!(!valid_outcome(&r,&e,CrmTargets::test()));
     }
     #[test]fn non_document_and_cross_family_duplicate(){
         let (mut r,mut e)=pair();
         e.corrected_fields_json=r#"{"document_type":"other"}"#.into();e.decision="NOT_DOCUMENT".into();
         r.document_type="other".into();r.status="NOT_DOCUMENT".into();r.item_id=0;r.entity_type_id=0;
-        assert!(valid_outcome(&r,&e));r.item_id=58;assert!(!valid_outcome(&r,&e));
+        assert!(valid_outcome(&r,&e,CrmTargets::test()));r.item_id=58;assert!(!valid_outcome(&r,&e,CrmTargets::test()));
         e.corrected_fields_json=r#"{"document_type":"invoice"}"#.into();e.decision="CONFIRMED".into();
-        r.document_type="invoice".into();r.status="EXISTING".into();r.entity_type_id=1140;assert!(valid_outcome(&r,&e));
-        r.status="CREATED".into();assert!(!valid_outcome(&r,&e));
+        r.document_type="invoice".into();r.status="EXISTING".into();r.entity_type_id=1140;assert!(valid_outcome(&r,&e,CrmTargets::test()));
+        r.status="CREATED".into();assert!(!valid_outcome(&r,&e,CrmTargets::test()));
+        let prod=CrmTargets::checked(1084,1078).unwrap();
+        r.entity_type_id=1084;
+        assert!(valid_outcome(&r,&e,prod));
+        assert!(!valid_outcome(&r,&e,CrmTargets::test()));
+        r.entity_type_id=1078;
+        r.status="EXISTING".into();
+        assert!(valid_outcome(&r,&e,prod));
     }
 
     #[tokio::test]
@@ -116,7 +129,7 @@ mod tests {
         sqlx::query("INSERT INTO review_outbox(event_id,request_id,payload) VALUES($1,$2,$3)")
             .bind(&e.event_id).bind(&e.request_id).bind(e.encode_to_vec()).execute(&pool).await?;
         let (live_changes,mut updates)=tokio::sync::broadcast::channel(16);
-        let a=App{db:pool.clone(),http:reqwest::Client::new(),portal:"review.example".into(),
+        let a=App{targets:CrmTargets::test(),db:pool.clone(),http:reqwest::Client::new(),portal:"review.example".into(),
             base:"https://review.example/".into(),app_code:Arc::new(OnceLock::new()),webhook:None,
             notify_enabled:false,install_lock:Arc::new(Mutex::new(())),review_users:Arc::new(BTreeSet::from([336])),
             live_changes,live_tickets:Arc::new(Mutex::new(live::Tickets::default())),
@@ -141,4 +154,13 @@ mod tests {
         sqlx::query(&format!("DROP SCHEMA {schema} CASCADE")).execute(&pool).await?;
         Ok(())
     }
+}
+
+#[cfg(test)]
+#[test]
+fn configured_final_targets(){
+    let targets=CrmTargets::checked(1084,1078).unwrap();
+    // Exercise full validation using the module's existing fixture in tests below.
+    assert_ne!(targets,CrmTargets::test());
+    assert!(CrmTargets::checked(1084,1084).is_err());
 }

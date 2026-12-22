@@ -53,8 +53,19 @@ fn crm_kind(kind:&str)->bool {kind=="invoice"||is_contract(kind)}
 fn other_kind(kind:&str)->bool {matches!(kind,"act"|"upd"|"vat_invoice"|"other")}
 fn label_kind(kind:&str)->&'static str {match kind {"invoice"=>"Счёт","contract"=>"Договор","supplement"=>"Дополнительное соглашение","specification"=>"Спецификация","act"=>"Акт","upd"=>"УПД","vat_invoice"=>"Счёт-фактура","other"=>"Прочий документ",_=>"Документ"}}
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct CrmTargets { invoice: u64, contract: u64 }
+impl CrmTargets {
+    fn checked(invoice:u64,contract:u64)->anyhow::Result<Self>{
+        anyhow::ensure!(invoice>0 && contract>0 && invoice<=i64::MAX as u64 && contract<=i64::MAX as u64 && invoice!=contract,"invalid CRM target IDs");
+        Ok(Self{invoice,contract})
+    }
+    #[cfg(test)]
+    fn test()->Self{Self{invoice:1134,contract:1140}}
+}
 #[derive(Clone)]
 struct App {
+    targets: CrmTargets,
     db: PgPool, http: reqwest::Client, portal: String, base: String,
     app_code: Arc<OnceLock<String>>, webhook: Option<reqwest::Url>, notify_enabled: bool,
     install_lock: Arc<Mutex<()>>, review_users: Arc<BTreeSet<i64>>,
@@ -268,9 +279,9 @@ fn needs_attention(state:&str)->bool {
 }
 fn crm_item_link(a:&App,state:&str,entity:Option<i64>,item:Option<i64>)->Option<String>{
     if !matches!(state,"DUPLICATE"|"CREATED"|"EXISTING"){return None}
-    let entity=entity.or_else(||(state=="DUPLICATE").then_some(1140))?;
+    let entity=entity.or_else(||(state=="DUPLICATE").then_some(a.targets.contract as i64))?;
     let item=item.filter(|v|*v>0)?;
-    let kind=match entity{1134=>"счёта",1140=>"договора",_=>return None};
+    let kind=if entity==a.targets.invoice as i64{"счёта"}else if entity==a.targets.contract as i64{"договора"}else{return None};
     Some(format!(r#"<a target="_blank" rel="noopener" href="https://{}/crm/type/{}/details/{}/">Карточка {} №{}</a>"#,esc(&a.portal),entity,item,kind,item))
 }
 fn outcome_message(state:&str)->&'static str {
@@ -319,7 +330,7 @@ fn edit_page(a:&App,r:&Review,s:&str)->Html<String>{
     }
     if r.state=="DUPLICATE" {
         if let Some(item)=r.resolved_item_id {
-            b.push_str(&format!(r#"<section><h2>Договор уже создан</h2><p>Этот экземпляр исключён из ручной проверки. Повторная карточка не создавалась.</p><a class="btn" target="_blank" rel="noopener" href="https://{}/crm/type/1140/details/{}/">Открыть договор №{}</a></section>"#,esc(&a.portal),item,item));
+            b.push_str(&format!(r#"<section><h2>Договор уже создан</h2><p>Этот экземпляр исключён из ручной проверки. Повторная карточка не создавалась.</p><a class="btn" target="_blank" rel="noopener" href="https://{}/crm/type/{}/details/{}/">Открыть договор №{}</a></section>"#,esc(&a.portal),a.targets.contract,item,item));
         }else{b.push_str("<section>Повторный документ. Проверьте журнал.</section>");}
         return page("Договор уже создан",&b)
     }
@@ -517,9 +528,18 @@ async fn health(State(a):State<App>)->R<Json<Value>>{let _:i32=sqlx::query_scala
 async fn install_js()->Response{([(header::CONTENT_TYPE,"application/javascript; charset=utf-8")],"BX24.init(function(){ BX24.installFinish(); });").into_response()}
 #[tokio::main]
 async fn main()->anyhow::Result<()> {
+    let transport=broker::Config::load()?;
+    let targets=transport.targets;
     let portal=env::var("B24_PORTAL")?;let base=env::var("PUBLIC_BASE_URL")?;
-    anyhow::ensure!(portal=="relits.bitrix24.ru","unexpected portal");
-    anyhow::ensure!(base=="https://idai.kenreskenres7772023777.netcraze.link/sbis-review/","unexpected base URL");
+    let portal_url=reqwest::Url::parse(&format!("https://{portal}/"))?;
+    anyhow::ensure!(portal_url.host_str()==Some(portal.as_str()) && portal_url.path()=="/"
+        && portal_url.username().is_empty() && portal_url.password().is_none()
+        && portal_url.port().is_none() && portal_url.query().is_none() && portal_url.fragment().is_none(),"invalid B24_PORTAL");
+    let base_url=reqwest::Url::parse(&base)?;
+    anyhow::ensure!(base_url.scheme()=="https" && base_url.host_str().is_some()
+        && base_url.username().is_empty() && base_url.password().is_none()
+        && base_url.query().is_none() && base_url.fragment().is_none()
+        && base_url.path().ends_with('/') && base_url.as_str()==base,"invalid PUBLIC_BASE_URL");
     let review_users=Arc::new(parse_review_users(&env::var("REVIEW_USER_IDS")?)?);
     let silent_setting=match env::var("NOTIFY_SILENT_MODE"){
         Ok(value)=>Some(value),
@@ -534,6 +554,7 @@ async fn main()->anyhow::Result<()> {
     anyhow::ensure!(!notify_enabled||webhook.is_some(),"B24_WEBHOOK required when notifications enabled");
     let db=PgPoolOptions::new().max_connections(8).connect(&env::var("DATABASE_URL")?).await?;
     sqlx::raw_sql(include_str!("schema.sql")).execute(&db).await?;
+    transport.bind_database(&db).await?;
     let _:Option<String>=sqlx::query_scalar("SELECT request_id FROM reviews LIMIT 1").fetch_optional(&db).await?; // refuse legacy v0.1 schema
     let app_code=Arc::new(OnceLock::new());
     if let Some(code)=sqlx::query_scalar::<_,String>("SELECT app_code FROM b24_app WHERE singleton=true").fetch_optional(&db).await?{
@@ -548,13 +569,13 @@ async fn main()->anyhow::Result<()> {
         notification_mode.label(),configured_ids.len(),notify_enabled,
         if notification_mode==notifications::Mode::Silent {"no notification jobs; no backfill on exit"}else{"new reviews only"});
     let (live_changes,_)=tokio::sync::broadcast::channel(256);
-    let a=App{live_changes,live_tickets:Arc::new(Mutex::new(live::Tickets::default())),live_slots:Arc::new(tokio::sync::Semaphore::new(128)),live_auth_slots:Arc::new(tokio::sync::Semaphore::new(16)),db,http:reqwest::Client::builder().redirect(reqwest::redirect::Policy::none()).timeout(Duration::from_secs(20)).build()?,portal,base,app_code,webhook,notify_enabled,review_users,install_lock:Arc::new(Mutex::new(()))};
+    let a=App{targets,live_changes,live_tickets:Arc::new(Mutex::new(live::Tickets::default())),live_slots:Arc::new(tokio::sync::Semaphore::new(128)),live_auth_slots:Arc::new(tokio::sync::Semaphore::new(16)),db,http:reqwest::Client::builder().redirect(reqwest::redirect::Policy::none()).timeout(Duration::from_secs(20)).build()?,portal,base,app_code,webhook,notify_enabled,review_users,install_lock:Arc::new(Mutex::new(()))};
     let aw=a.clone();tokio::spawn(async move{loop{if worker_once(&aw).await.is_err(){eprintln!("notification worker operation failed")}tokio::time::sleep(Duration::from_secs(30)).await;}});
-    broker::start(a.clone())?;
+    broker::start(a.clone(),transport)?;
     let router=Router::new().route("/",get(app_get).post(app_post)).route("/health",get(health)).route("/install.js",get(install_js)).route("/assets/review-index.js",get(index_js)).route("/assets/review-live.js",get(live::script)).route("/live",get(live::upgrade)).route("/live/ticket",post(live::issue_ticket)).route("/live/session",get(live::session_status)).route("/auth/bitrix",post(auth_post)).route("/cabinet",get(cabinet))
         .route("/submit/{id}",post(submit)).route("/reclassify/{id}",post(reclassify)).route("/document/{id}",post(document)).layer(DefaultBodyLimit::max(1024*1024))
         .layer(middleware::from_fn_with_state(a.clone(),headers)).with_state(a);
-    let listener=tokio::net::TcpListener::bind("127.0.0.1:8091").await?;println!("sbis-review-service listening on 127.0.0.1:8091");axum::serve(listener,router).await?;Ok(())
+    let listen:std::net::SocketAddr=env::var("REVIEW_LISTEN_ADDR").unwrap_or_else(|_|"127.0.0.1:8091".into()).parse()?;anyhow::ensure!(listen.ip().is_loopback() && listen.port()>0,"Review listener must be loopback");let listener=tokio::net::TcpListener::bind(listen).await?;println!("sbis-review-service listening on {listen}");axum::serve(listener,router).await?;Ok(())
 }
 #[cfg(test)]mod tests{use super::*;
  #[test]fn file_disposition_utf8(){let h=document_disposition("65-26 ИП Дудина.pdf",false);assert!(h.starts_with("attachment;"));assert!(h.contains("filename*=UTF-8''65-26%20%D0%98%D0%9F"));assert!(h.ends_with(".pdf"));assert!(!document_disposition("../a\r\n.pdf",true).contains('\r'));}

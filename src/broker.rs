@@ -1,15 +1,65 @@
 //! All cross-service traffic is AMQPS. Database outbox is committed with UI changes.
 use super::{wire::*, *};
-use anyhow::{ensure, Result};
+use anyhow::{ensure, Context, Result};
 use lapin::{options::*, types::FieldTable, BasicProperties, Connection, ConnectionProperties, Channel, publisher_confirm::Confirmation};
 use prost::Message;
 use tokio_amqp::*;
 use futures_util::StreamExt;
 
 const MAX_BODY: usize=8*1024*1024;
-#[derive(Clone)]struct Config{url:String,requests:String,responses:String}
-impl Config{
- fn load()->Result<Self>{let url=env::var("AMQP_URL")?;ensure!(url.starts_with("amqps://"),"AMQPS required");let prefix=env::var("REVIEW_QUEUE_PREFIX").unwrap_or_else(|_|"relits.test1134".into());ensure!(prefix=="relits.test1134","v0.2 supports TEST queues only");Ok(Self{url,requests:format!("{prefix}.review.requests"),responses:format!("{prefix}.review.responses.sbis")})}
+
+fn queue_pair_valid(requests: &str, responses: &str) -> bool {
+    fn valid(q: &str) -> bool {
+        !q.is_empty() && q.len() <= 200 && q.as_bytes()[0].is_ascii_alphanumeric()
+            && q.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b,b'_'|b'-'|b'.'))
+            && !q.starts_with("amq.") && !q.ends_with(".dead")
+    }
+    valid(requests) && valid(responses) && requests != responses
+}
+fn validate_broker_scope(url:&str)->anyhow::Result<()>{
+    let url=reqwest::Url::parse(url).map_err(|_|anyhow::anyhow!("invalid AMQP URL"))?;
+    ensure!(url.scheme()=="amqps"&&url.host_str().is_some(),"AMQPS URL required");
+    Ok(())
+}
+#[derive(Clone)]
+pub(crate) struct Config {
+    url:String, requests:String, responses:String, pub(crate) targets:CrmTargets,
+}
+impl Config {
+    pub(crate) fn load()->Result<Self>{
+        let url=env::var("AMQP_URL")?;validate_broker_scope(&url)?;
+        let requests=env::var("REVIEW_REQUEST_QUEUE")?;
+        let responses=env::var("REVIEW_RESPONSE_QUEUE")?;
+        ensure!(queue_pair_valid(&requests,&responses),"invalid Review queue pair");
+        let targets=CrmTargets::checked(env::var("CRM_INVOICE_ENTITY_TYPE_ID")?.parse()?,env::var("CRM_CONTRACT_ENTITY_TYPE_ID")?.parse()?)?;
+        Ok(Self{url,requests,responses,targets})
+    }
+    pub(crate) async fn bind_database(&self, db:&PgPool)->Result<()> {
+        // A persistent deployment marker, not a notification setting. A production
+        // process must never republish an existing test outbox.
+        let mut tx=db.begin().await?;
+        sqlx::query("SELECT pg_advisory_xact_lock(174115331)").execute(&mut *tx).await?;
+        sqlx::query("CREATE TABLE IF NOT EXISTS review_deployment(singleton boolean PRIMARY KEY CHECK(singleton), scope text NOT NULL)").execute(&mut *tx).await?;
+        let scope=serde_json::json!([self.targets.invoice,self.targets.contract,self.requests,self.responses]).to_string();
+        let old:Option<String>=sqlx::query_scalar("SELECT scope FROM review_deployment WHERE singleton").fetch_optional(&mut *tx).await?;
+        if let Some(old)=old {
+            if old!=scope {
+                // Older marker contained a leading boolean; migrate only an exact identity match.
+                let v:serde_json::Value=serde_json::from_str(&old)?;
+                let a=v.as_array().context("invalid review scope")?;
+                let expected:serde_json::Value=serde_json::from_str(&scope)?;
+                ensure!(a.len()==5&&a[0].is_boolean()&&a[1..]==expected.as_array().unwrap()[..],"review database belongs to another target or queue pair");
+                sqlx::query("UPDATE review_deployment SET scope=$1 WHERE singleton=true").bind(&scope).execute(&mut *tx).await?;
+            }
+        }else{
+            let has_rows:bool=sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM reviews) OR EXISTS(SELECT 1 FROM review_outbox)").fetch_one(&mut *tx).await?;
+            ensure!(!has_rows||env::var("REVIEW_ADOPT_UNMARKED_DB").as_deref()==Ok("YES"),"unmarked nonempty review database; verify identity and set REVIEW_ADOPT_UNMARKED_DB=YES once");
+            sqlx::query("INSERT INTO review_deployment(singleton,scope) VALUES(true,$1)").bind(scope).execute(&mut *tx).await?;
+        }
+        tx.commit().await?;
+        println!("[REVIEW CONFIG] targets={}/{} queues={}/{}",self.targets.invoice,self.targets.contract,self.requests,self.responses);
+        Ok(())
+    }
 }
 pub async fn enqueue(tx:&mut sqlx::Transaction<'_,sqlx::Postgres>,event:&ReviewEvent)->Result<(),sqlx::Error>{
  sqlx::query("INSERT INTO review_outbox(event_id,request_id,payload) VALUES($1,$2,$3) ON CONFLICT(event_id) DO NOTHING").bind(&event.event_id).bind(&event.request_id).bind(event.encode_to_vec()).execute(&mut **tx).await?;Ok(())
@@ -67,12 +117,9 @@ async fn reclass_result(a:&App,r:ReviewReclassifyResult,body:&[u8])->Result<bool
  let expected:Value=serde_json::from_str(&e.corrected_fields_json)?;
  if e.kind!="RECLASSIFY"||e.event_id!=r.event_id||e.request_id!=r.request_id||e.review_id!=r.review_id||e.source_sha256!=r.source_sha256||e.source_revision!=r.source_revision||strv(&expected,"document_type")!=r.target_type.as_str(){return Ok(false)}
  let Some(version)=expected["version"].as_i64() else{return Ok(false)};
- // The consumer is scoped to the test queue set. Title suffix is opaque
- // user-supplied metadata, not an authorization policy. Synthetic unmarked
- // smoke requests cannot resolve to a CRM duplicate. All identity/version
- // guards and the positive contract item ID check above remain in force.
- let n=sqlx::query("UPDATE reviews SET initial_fields=$1,reclass_error=NULLIF($2,''),state=$10,resolved_item_id=$11,version=version+1 WHERE id=$3 AND request_id=$4 AND original_sha256=$5 AND source_revision=$6 AND reclass_event_id=$7 AND selected_type=$8 AND version=$9 AND state='RECLASSIFY_PENDING' AND ($11::bigint IS NULL OR length(btrim(title_suffix)) BETWEEN 1 AND 100)")
- .bind(fields).bind(&r.error).bind(id).bind(&r.request_id).bind(&r.source_sha256).bind(r.source_revision as i64).bind(&r.event_id).bind(&r.target_type).bind(version).bind(if resolved_item.is_some(){"DUPLICATE"}else{"OPEN"}).bind(resolved_item).execute(&mut *tx).await?.rows_affected();
+ // Deployment-scoped DB and exact event identity, not title suffix, authorize the result.
+ let n=sqlx::query("UPDATE reviews SET initial_fields=$1,reclass_error=NULLIF($2,''),state=$10,resolved_item_id=$11,resolved_entity_type_id=CASE WHEN $11::bigint IS NULL THEN NULL ELSE $12::bigint END,version=version+1 WHERE id=$3 AND request_id=$4 AND original_sha256=$5 AND source_revision=$6 AND reclass_event_id=$7 AND selected_type=$8 AND version=$9 AND state='RECLASSIFY_PENDING'")
+ .bind(fields).bind(&r.error).bind(id).bind(&r.request_id).bind(&r.source_sha256).bind(r.source_revision as i64).bind(&r.event_id).bind(&r.target_type).bind(version).bind(if resolved_item.is_some(){"DUPLICATE"}else{"OPEN"}).bind(resolved_item).bind(a.targets.contract as i64).execute(&mut *tx).await?.rows_affected();
  if n!=1{return Ok(false)}
  sqlx::query("INSERT INTO review_reclass_results(event_id,request_id,payload_sha256) VALUES($1,$2,$3)").bind(&r.event_id).bind(&r.request_id).bind(hash).execute(&mut *tx).await?;
  sqlx::query("UPDATE review_outbox SET received_at=COALESCE(received_at,now()) WHERE event_id=$1").bind(&r.event_id).execute(&mut *tx).await?;
@@ -122,7 +169,7 @@ async fn run(a:&App,c:&Config)->Result<()>{
  };
  tokio::select!{r=receive=>r,r=publish=>r}
 }
-pub fn start(a:App)->Result<()>{let c=Config::load()?;tokio::spawn(async move{loop{if run(&a,&c).await.is_err(){eprintln!("[REVIEW AMQP] disconnected or operation failed; retry in 5s")}tokio::time::sleep(Duration::from_secs(5)).await;}});Ok(())}
+pub fn start(a:App,c:Config)->Result<()>{tokio::spawn(async move{loop{if run(&a,&c).await.is_err(){eprintln!("[REVIEW AMQP] disconnected or operation failed; retry in 5s")}tokio::time::sleep(Duration::from_secs(5)).await;}});Ok(())}
 #[cfg(test)]mod tests{use super::*;
  #[test]fn basic_wire_request(){let b=b"%PDF-test".to_vec();let mut r=ReviewRequest{request_id:"job-1--review-1".into(),job_id:"job-1".into(),document_type:"contract".into(),assigned_user_id:0,filename:"test.pdf".into(),source_sha256:digest(&b),original_document:b,recognized_fields_json:"{}".into(),reason:"test".into(),source_revision:1,title_suffix:"[THREE-DAY-TEST]".into()};assert!(valid_request(&r));let bytes=r.encode_to_vec();assert_eq!(ReviewRequest::decode(bytes.as_slice()).unwrap(),r);for marker in ["[LIGHT-FOOT]","Произвольный суффикс","test 05.10"] {
      r.title_suffix=marker.into();assert!(valid_request(&r));
@@ -147,7 +194,7 @@ pub fn start(a:App)->Result<()>{let c=Config::load()?;tokio::spawn(async move{lo
          let (live_changes,_)=tokio::sync::broadcast::channel(16);
          let code=Arc::new(OnceLock::new());
          let _=code.set("local.test.1234".to_owned());
-         let mut a=App{
+         let mut a=App{targets:CrmTargets::test(),
              db:pool.clone(),http:reqwest::Client::new(),portal:"review.example".into(),
              base:"https://review.example/".into(),app_code:code,webhook:None,
              notify_enabled:false,install_lock:Arc::new(Mutex::new(())),
