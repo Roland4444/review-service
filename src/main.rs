@@ -299,6 +299,15 @@ fn outcome_message(state:&str)->&'static str {
     }
 }
 fn final_reason<'a>(state:&str,raw:&'a str)->&'a str {
+    if raw=="possible historical invoice with same number; review before adding" {
+        return "В Битриксе уже есть счёт с таким номером. Новая карточка не создана.";
+    }
+    if raw.starts_with("invoice contract resolution: ") {
+        return "Поиск договора завершился ошибкой до создания карточки.";
+    }
+    if raw=="stated contract not found for invoice parties and date" {
+        return "Договор по номеру, дате и ИНН сторон не найден. Карточка не создана.";
+    }
     let localized=ru::reason(raw);
     if localized==ru::UNKNOWN_REASON {
         if state=="RECONCILE" {"Не удалось подтвердить результат записи. Проверьте журнал Lisp и Битрикс24."}
@@ -342,6 +351,17 @@ fn edit_page(a:&App,r:&Review,s:&str)->Html<String>{
         b.push_str(&format!("<section role=\"status\"><h2>{}</h2><p>{}</p>",esc(ru::state(&r.state)),esc(outcome_message(&r.state))));
         if let Some(link)=crm_item_link(a,&r.state,r.resolved_entity_type_id,r.resolved_item_id) {b.push_str(&link);}
         if let Some(err)=&r.final_error {b.push_str(&format!("<p class=\"note\">{}</p>",esc(final_reason(&r.state,err))));}
+        let normal_retry = final_result::can_retry_create(&r.state,&r.effective_type,r.final_error.as_deref());
+        let force_retry = a.targets.invoice == 1084
+            && final_result::can_force_create(&r.state,&r.effective_type,r.final_error.as_deref());
+        if r.document_type == "invoice" && r.resolved_item_id.is_none() && (normal_retry || force_retry) {
+            b.push_str(&format!(r#"<form class="card" method="post" action="{}retry-create/{}"><input type="hidden" name="session" value="{}"><input type="hidden" name="version" value="{}"><p>Будут отправлены уже подтверждённые реквизиты.</p>"#,esc(&a.base),r.id,esc(s),r.version));
+            if force_retry {
+                let required = if normal_retry { "" } else { " required" };
+                b.push_str(&format!(r#"<p><label><input type="checkbox" name="force_create" value="yes" style="display:inline;width:auto" aria-describedby="force-create-help"{required}> Форсированно создать счёт</label><small id="force-create-help">Создание может добавить второй счёт с тем же номером в боевую воронку.</small></p>"#));
+            }
+            b.push_str("<button>Повторить создание карточки</button></form>");
+        }
         if crm_kind(&r.effective_type) {
             if let Some(fields)=&r.corrected_fields {
                 b.push_str("<details><summary>Подтверждённые реквизиты</summary><dl>");
@@ -554,6 +574,7 @@ async fn main()->anyhow::Result<()> {
     anyhow::ensure!(!notify_enabled||webhook.is_some(),"B24_WEBHOOK required when notifications enabled");
     let db=PgPoolOptions::new().max_connections(8).connect(&env::var("DATABASE_URL")?).await?;
     sqlx::raw_sql(include_str!("schema.sql")).execute(&db).await?;
+    sqlx::raw_sql(include_str!("create_retry.sql")).execute(&db).await?;
     transport.bind_database(&db).await?;
     let _:Option<String>=sqlx::query_scalar("SELECT request_id FROM reviews LIMIT 1").fetch_optional(&db).await?; // refuse legacy v0.1 schema
     let app_code=Arc::new(OnceLock::new());
@@ -573,7 +594,7 @@ async fn main()->anyhow::Result<()> {
     let aw=a.clone();tokio::spawn(async move{loop{if worker_once(&aw).await.is_err(){eprintln!("notification worker operation failed")}tokio::time::sleep(Duration::from_secs(30)).await;}});
     broker::start(a.clone(),transport)?;
     let router=Router::new().route("/",get(app_get).post(app_post)).route("/health",get(health)).route("/install.js",get(install_js)).route("/assets/review-index.js",get(index_js)).route("/assets/review-live.js",get(live::script)).route("/live",get(live::upgrade)).route("/live/ticket",post(live::issue_ticket)).route("/live/session",get(live::session_status)).route("/auth/bitrix",post(auth_post)).route("/cabinet",get(cabinet))
-        .route("/submit/{id}",post(submit)).route("/reclassify/{id}",post(reclassify)).route("/document/{id}",post(document)).layer(DefaultBodyLimit::max(1024*1024))
+        .route("/submit/{id}",post(submit)).route("/retry-create/{id}",post(final_result::retry_create)).route("/reclassify/{id}",post(reclassify)).route("/document/{id}",post(document)).layer(DefaultBodyLimit::max(1024*1024))
         .layer(middleware::from_fn_with_state(a.clone(),headers)).with_state(a);
     let listen:std::net::SocketAddr=env::var("REVIEW_LISTEN_ADDR").unwrap_or_else(|_|"127.0.0.1:8091".into()).parse()?;anyhow::ensure!(listen.ip().is_loopback() && listen.port()>0,"Review listener must be loopback");let listener=tokio::net::TcpListener::bind(listen).await?;println!("sbis-review-service listening on {listen}");axum::serve(listener,router).await?;Ok(())
 }
